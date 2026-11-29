@@ -275,8 +275,19 @@ def _apply(d: Derived, e: Event) -> bool:
         d.anomalies.append(("event_without_reservation", e.event_id, rid))
         return False
     r = d.reservations[rid]
+
+    # 026 P0-1：归属校验必须在**任何状态变更之前**（否则会污染池账本/六桶）
+    if e.aid != r.aid or e.resource != r.resource or e.pool != r.pool:
+        d.anomalies.append((
+            "attribution_mismatch", e.event_id,
+            ("aid", e.aid, r.aid),
+            ("resource", e.resource, r.resource),
+            ("pool", e.pool, r.pool),
+        ))
+        return False
+
     d.events_by_res.setdefault(rid, []).append(e)
-    p = d.pool[(e.resource, e.pool)]
+    p = d.pool[(r.resource, r.pool)]           # 用预留自身的 resource/pool
     q = e.qty or 0
 
     if e.kind == KIND_CONSUME:
@@ -307,8 +318,9 @@ def _apply(d: Derived, e: Event) -> bool:
         r.reserved_remaining -= q
         r.transferred_out_total += q
         p["reserved"] -= q
-        tgt = Reservation(reservation_id=tgt_id, aid=e.target or "?", resource=e.resource,
-                          pool=e.pool, qty=q, reserved_remaining=q,
+        tgt = Reservation(reservation_id=tgt_id, aid=e.target or "?",
+                          resource=r.resource, pool=r.pool,   # 026：目标强制继承源的 resource/pool
+                          qty=q, reserved_remaining=q,
                           origin_request_id=e.target_origin_request_id or e.operation_id,
                           parent_reservation_id=rid, created_gen=e.gen)
         d.reservations[tgt_id] = tgt
@@ -365,6 +377,14 @@ def check_all(d: Derived) -> list[tuple[str, bool, str]]:
     # C2 不超卖（存储值）
     neg = [(k, p["available"]) for k, p in d.pool.items() if p["available"] < 0]
     out.append(("C2", not neg, f"负可用 {neg}" if neg else "ok"))
+
+    # C2b 池级各余额非负（026 新增；C2 定义仅为 available>=0，不改其语义）
+    neg2 = []
+    for k, pp in d.pool.items():
+        for fld in ("available", "reserved", "consumed", "unknown"):
+            if pp[fld] < 0:
+                neg2.append((k, fld, pp[fld]))
+    out.append(("C2b", not neg2, f"池级负余额 {neg2}" if neg2 else "ok"))
 
     # C3a 全局等式（存储值；available 现为纯累加，可抓漏更新）
     bad3 = []

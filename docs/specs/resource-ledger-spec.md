@@ -1,6 +1,6 @@
 # HARA Resource Ledger 详细设计（SPEC）
 
-> 日期：2026-11-29（**021 修订**：C14 原始顺序校验、seq 原子分配、D1/D2 状态同步）
+> 日期：2026-11-29（**026 修订**：归属校验前置于重建、新增 C2b；此前 021 修订：C14 原始顺序校验、seq 原子分配、D1/D2 状态同步）
 > 状态：**设计稿，未实施**。基线见 `HARA-BASELINE-FREEZE.md`。
 > 定位：取代现有两个互不相通的计数器（`agents.ResourceRegistry` 与 `risk.LeaseManager.leases`）。
 
@@ -710,6 +710,7 @@ def rebuild(events_in_append_order):
 | C1a | 消耗型 `reserved+consumed+unknown ≤ capacity` | 示例 A `0+3+0=3≤80` | consumed 记 81 | PASS/FAIL |
 | C1b | 占用型 `reserved+occupied+unknown ≤ capacity` | 示例 B `2+1+0=3≤80` | occupied 79 且 r=5 | PASS/FAIL |
 | C2 | `available ≥ 0` | 示例 A `77` | 超额 → -1 | PASS/FAIL |
+| **C2b** | **池级四个余额字段逐个非负**（`available` / `reserved` / `consumed` / `unknown`）— 026 新增；**C2 语义保持仅覆盖 available，未被改写** | 示例 A 全 ≥0 | `reserved=-5, consumed=+5`（总量仍守恒） | PASS/FAIL |
 | C3a | 消耗型 `avail+r+c+u == capacity` | `77+0+3+0=80` | 删一条 RELEASE | PASS/FAIL |
 | C3b | 占用型 `avail+r+o+u == capacity` | `77+2+0+1+0=80` | 只减 occupied | PASS/FAIL |
 | **C3c** | **`qty == r+o+c+u+rel+tout`** | 示例 G 源 `5=2+0+0+0+0+3` | 016 的旧式（无 tout）→ `5≠2` | PASS/FAIL |

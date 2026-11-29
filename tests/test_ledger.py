@@ -861,6 +861,146 @@ def test_025_c6_all_classes() -> None:
           f"{len(l.derived.business_log)}/{len(l.derived.context_log)}/{len(l.derived.conflict_log)}")
 
 
+# ---------------------------------------------------------------- 21 归属校验：fold 重建（026 P0-1）
+def _state_of(d) -> tuple:
+    """把可观察状态压成可比较结构（六桶 / 四池字段 / 批次 / 溯源 / 索引）。"""
+    return (
+        {k: v.buckets for k, v in d.reservations.items()},
+        {k: dict(v) for k, v in d.pool.items()},
+        {k: (v["reservation_id"], v["qty"], v["reconciled"]) for k, v in d.batches.items()},
+        {k: len(v) for k, v in d.events_by_res.items()},
+        dict(d.result_index),
+    )
+
+
+def test_026_attribution_fold() -> None:
+    base = [ev(1, KIND_RESERVE, op="R1", rid="res-1", qty=5, origin="R1", aid="A",
+               resource="cpu", pool="normal")]
+    baseline = _state_of(fold(base, CAP))
+
+    cases = [
+        ("21.1 CONSUME aid 不符", ev(2, KIND_CONSUME, op="C1", rid="res-1", qty=1,
+                                     origin="R1", aid="B", resource="cpu", pool="normal")),
+        ("21.2 CONSUME pool 不符", ev(2, KIND_CONSUME, op="C2", rid="res-1", qty=1,
+                                      origin="R1", aid="A", resource="cpu", pool="safety")),
+        ("21.3 CONSUME resource 不符", ev(2, KIND_CONSUME, op="C3", rid="res-1", qty=1,
+                                          origin="R1", aid="A", resource="bus", pool="normal")),
+        ("21.4 RELEASE aid 不符", ev(2, KIND_RELEASE, op="L1", rid="res-1", qty=1,
+                                     from_bucket="reserved", origin="R1", aid="B",
+                                     resource="cpu", pool="normal")),
+        ("21.5 TRANSFER 源 aid 不符", ev(2, KIND_TRANSFER, op="T1", rid="res-1", qty=1,
+                                         target="B", tgt_rid="res-2", origin="R1",
+                                         tgt_origin="T1", parent="res-1", aid="B",
+                                         resource="cpu", pool="normal")),
+        ("21.6 MARK_UNKNOWN aid 不符", ev(2, KIND_UNKNOWN, op="U1", rid="res-1", qty=1,
+                                          source_bucket="reserved", ubid="ub-1", origin="R1",
+                                          aid="B", resource="cpu", pool="normal")),
+        ("21.7 RECONCILE aid 不符", ev(2, KIND_RECONCILE, op="X1", rid="res-1", ubid="ub-9",
+                                       uq=1, cq=1, origin="R1", aid="B",
+                                       resource="cpu", pool="normal")),
+    ]
+
+    for name, bad in cases:
+        d = fold(base + [bad], CAP)
+        ann = [a for a in d.anomalies if a[0] == "attribution_mismatch"]
+        check(f"{name}: 记 attribution_mismatch", bool(ann), "有 anomaly", str(ann[:1]))
+        check(f"{name}: 不入 result_index", bad.operation_id not in d.result_index,
+              "无该 op", str(sorted(d.result_index)))
+        check(f"{name}: 入 not_applied",
+              (bad.operation_id, bad.event_id) in d.not_applied, "已记录", str(d.not_applied))
+        check(f"{name}: 零部分副作用", _state_of(d) == baseline,
+              "状态与'去掉该事件'完全相同", "相同" if _state_of(d) == baseline else "有差异")
+        chk = {i: ok for i, ok, _ in check_all(d)}
+        check(f"{name}: 检查器不被污染",
+              all(chk[i] for i in ("C1a", "C2", "C2b", "C3a", "C3c", "C3d", "C4")),
+              "C1a/C2/C2b/C3a/C3c/C3d/C4 全通过",
+              str({i: chk[i] for i in ("C1a", "C2", "C2b", "C3a", "C3c", "C3d", "C4")}))
+
+    # 正控制：归属正确的同类事件必须生效
+    good = [
+        ("21.8 CONSUME 正控制",
+         ev(2, KIND_CONSUME, op="C9", rid="res-1", qty=1, origin="R1", aid="A",
+            resource="cpu", pool="normal"),
+         lambda dd: dd.reservations["res-1"].buckets == (4, 0, 1, 0, 0, 0)),
+        ("21.9 RELEASE 正控制",
+         ev(2, KIND_RELEASE, op="L9", rid="res-1", qty=1, from_bucket="reserved", origin="R1",
+            aid="A", resource="cpu", pool="normal"),
+         lambda dd: dd.reservations["res-1"].buckets == (4, 0, 0, 0, 1, 0)),
+    ]
+    for name, goodev, pred in good:
+        dg = fold(base + [goodev], CAP)
+        check(f"{name}: 生效", goodev.operation_id in dg.result_index and pred(dg),
+              "APPLIED 且桶变化正确", str(dg.reservations["res-1"].buckets))
+
+
+# ---------------------------------------------------------------- 22 池级负值（026 P0-2）
+def test_026_pool_negative() -> None:
+    # 释放超过 reserved：reserved 变负，但 available+reserved+consumed+unknown 仍等于 capacity
+    d = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", aid="A",
+           resource="cpu", pool="normal"),
+        ev(2, KIND_RELEASE, op="L", rid="res-1", qty=10, from_bucket="reserved", origin="R",
+           aid="A", resource="cpu", pool="normal"),
+    ], CAP)
+    p = d.pool[("cpu", "normal")]
+    chk = {i: ok for i, ok, _ in check_all(d)}
+    check("22.1 构造出 reserved 为负", p["reserved"] < 0, "reserved<0", str(p["reserved"]))
+    check("22.2 C1a 抓不到（reserved+consumed+unknown 未超容量）", chk["C1a"] is True,
+          "C1a=True", str(chk["C1a"]))
+    check("22.3 C2 抓不到（available 仍 ≥0，语义仅限 available）", chk["C2"] is True,
+          "C2=True", str(chk["C2"]))
+    check("22.4 C3a 抓不到（总量守恒成立）", chk["C3a"] is True, "C3a=True", str(chk["C3a"]))
+    check("22.5 C2b 必须抓到池级负值", chk["C2b"] is False, "C2b=False", str(chk["C2b"]))
+
+    # 四类池字段逐一验证 C2b 能抓
+    import copy
+    l = Ledger(CAP)
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="ok")
+    for fld in ("available", "reserved", "consumed", "unknown"):
+        dd = copy.deepcopy(l.derived)
+        dd.pool[("cpu", "normal")][fld] = -1
+        c = {i: ok for i, ok, _ in check_all(dd)}
+        check(f"22.6 C2b 抓 {fld} 负值", c["C2b"] is False, "C2b=False", str(c["C2b"]))
+
+    # 正控制
+    check("22.7 正常账本 C2b 通过", {i: ok for i, ok, _ in l.checks()}["C2b"] is True,
+          "C2b=True", str({i: ok for i, ok, _ in l.checks()}["C2b"]))
+
+
+# ---------------------------------------------------------------- 23 实时 vs 重建 归属一致（026）
+def test_026_live_rebuild_attribution() -> None:
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="R1")
+    rid = r["reservation_id"]
+
+    live_rej = l.consume(aid="B", resource="cpu", pool="normal", reservation_id=rid,
+                         qty=1, gen=0, operation_id="C1")
+    check("23.1 实时接口拒绝跨 aid 消费",
+          live_rej.get("ok") is False and live_rej.get("reason") == "not_owner",
+          "BUSINESS/not_owner", str(live_rej))
+
+    # 把同样归属错误的事件塞进日志：fold 也必须拒
+    d = fold([
+        ev(1, KIND_RESERVE, op="R1", rid="res-1", qty=5, origin="R1", aid="A",
+           resource="cpu", pool="normal"),
+        ev(2, KIND_CONSUME, op="C1", rid="res-1", qty=1, origin="R1", aid="B",
+           resource="cpu", pool="normal"),
+    ], CAP)
+    check("23.2 fold 同样拒绝（不标 APPLIED）", "C1" not in d.result_index,
+          "无 C1", str(sorted(d.result_index)))
+    check("23.3 fold 记录 anomaly",
+          any(a[0] == "attribution_mismatch" for a in d.anomalies), "有 anomaly",
+          str([a[0] for a in d.anomalies]))
+
+    # 实时与重建在**合法**路径保持一致
+    l.consume(aid="A", resource="cpu", pool="normal", reservation_id=rid, qty=2, gen=0,
+              operation_id="C2")
+    live = l.derived
+    re = l.rebuild()
+    same = (_state_of(live) == _state_of(re))
+    check("23.4 实时与重建状态一致", same, "完全一致", "一致" if same else "有差异")
+
+
 def main() -> int:
     print("=" * 70)
     print("Resource Ledger 独立测试（第一阶段：消耗型 cpu/bus）")
@@ -871,7 +1011,8 @@ def main() -> int:
                test_023_generation, test_023_ownership, test_023_buckets,
                test_023_context_idempotency, test_023_creation_ids, test_023_checkers,
                test_025_no_false_applied, test_025_origin_strict, test_025_reject_gen,
-               test_025_c6_all_classes):
+               test_025_c6_all_classes, test_026_attribution_fold, test_026_pool_negative,
+               test_026_live_rebuild_attribution):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print("\n" + "=" * 70)
