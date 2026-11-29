@@ -1,8 +1,10 @@
 # HARA Fencing 详细设计（SPEC）
 
-> 日期：2026-11-29
+> 日期：2026-11-29（**014 修订**）
 > 状态：**设计稿，未实施**。
 > 前置事实：现有代码中 `fencing`、`epoch` 命中 **0**（基线冻结文档 §2）。
+
+**014 修订摘要**：闭合重启语义缺口（§3.2 范围收缩、§3.3 状态矩阵、§3.4 三种状态变化严格区分、§5 场景 F1–F7）。旧代际"永不回退"只在**单个 PRE 生命周期内**成立；跨重启不在第一阶段验证范围。
 
 ---
 
@@ -10,12 +12,10 @@
 
 > **Coordinator 生成新代际的 Token ≠ 所有受保护资源入口已完成旧代际隔离。**
 
-这条不是提醒，是本设计的**第一公理**。它决定了两件事：
+这条是第一公理。它决定：
 
 1. 新代际是**两阶段**的：`ISSUED`（签发）与 `CONFIRMED`（确认安装）；
-2. 在确认之前，**不得宣称**"旧授权已被围栏"，只能宣称"新授权已可签发"。
-
-任何把它写成"发新 token 就完成切换"的表述，都是错的。
+2. 确认之前，**不得宣称**"旧授权已被围栏"，只能宣称"新授权已可签发"。
 
 ---
 
@@ -23,266 +23,326 @@
 
 | 权威 | 拥有什么 | 不拥有什么 |
 |---|---|---|
-| **Coordinator** | **代际签发权**：决定 `gen` 递增、签发 Token | 不决定某入口是否已安装；不验证本地授权 |
-| **Resource Executor** | **本地授权验证权**：判断"我手上这张 token 现在能不能用" | 不签发代际；不维护全局最高代际 |
-| **受保护资源入口**（Protected Resource Entry, PRE） | **最高已接受代际的维护权**（barrier owner） | 不签发；不替 Executor 做业务判断 |
-
-**为什么必须三分**：签发权若同时拥有"生效判定权"，就会出现"我签发即生效"的错觉；验证权若与维护权合并，就无法表达"入口拒绝了更高代际"这种情况。
+| **Coordinator** | **代际签发权** | 不决定某入口是否已安装；不验证本地授权 |
+| **Resource Executor** | **本地授权验证权** | 不签发代际；不维护全局最高代际 |
+| **受保护资源入口（PRE）** | **最高已接受代际的维护权**（barrier owner） | 不签发；不替 Executor 做业务判断 |
 
 ---
 
-## 2. Fencing Token 的结构与作用范围
+## 2. Fencing Token 的结构与范围
 
 ```python
 @dataclass(frozen=True)
 class FencingToken:
     token_id: str
-    gen: int              # 代际，单调递增
+    gen: int
     coordinator_id: str
-    scope: tuple[str, ...]  # 作用于哪些资源入口（如 ("entry:wheel", "entry:bus")）
+    scope: tuple[str, ...]   # 作用的入口集合
     issued_us: int
     expires_us: int
     nonce: str
-    mac: str              # 目前是 HMAC 式占位（见 §9 保证边界）
+    mac: str                 # 现有实现的 HMAC 式占位
 ```
-
-作用范围（**必须窄**）：
 
 | 维度 | 规则 |
 |---|---|
-| 资源维度 | token 只对 `scope` 内列出的入口有效，跨入口不通用 |
-| 时间维度 | `expires_us` 到点即失效，与 `gen` 无关 |
-| 权限维度 | 只授权"执行/占用"，**不授权签发新代际** |
-| 地域维度 | 第一代单节点，`scope` 全部指向本节点入口 |
+| 资源 | 只对 `scope` 内入口有效 |
+| 时间 | `expires_us` 到点即失效，与 `gen` 无关 |
+| 权限 | 只授权执行/占用，**不授权签发** |
+| 地域 | 第一阶段单节点，`scope` 全指向本节点入口 |
 
 ---
 
-## 3. 新代际的安装与确认（两阶段）
+## 3. 重启语义（014 核心修订）
 
-```
-阶段 A：签发（Coordinator）
-  gen = current_gen + 1
-  写 ISSUE 记录（本地审计）
-  向 scope 内所有入口推送 INSTALL(gen, token)
+### 3.1 原问题（必须保留记录）
 
-阶段 B：安装（每个入口独立完成）
-  入口收到 INSTALL(gen)：
-    if gen > max_accepted_gen:
-        max_accepted_gen = gen            ← barrier 在此刻对该入口生效
-        回 ACK(gen, entry_id, accepted_us)
-    else:
-        回 REJECT(gen, reason="stale_or_duplicate")
+旧规范同时宣称两件事：
 
-阶段 C：确认（Coordinator）
-  收到全部 scope 内入口的 ACK → 记 gen 状态 = CONFIRMED
-  若超时未收齐 → 状态 = PARTIAL（**不得宣称已完成围栏**）
-```
+- **A**：Coordinator 的 `current_gen`、Executor 的授权状态、PRE 的 `max_accepted_gen`、Ledger 的事件日志**全部易失**（最小仿真模型 §3）；
+- **B**：入口一旦升到 `G`，**永不回退**（本文件旧 §4）。
 
-**三态**：
+二者冲突：如果 PRE 重启丢掉 `max_accepted_gen`，那么"永不回退"在跨重启时就**不成立**。旧规范无法证明"旧代际在 Coordinator / PRE 重启后仍然失效"。
 
-| 状态 | 含义 | 允许宣称什么 |
+### 3.2 第一阶段：范围收缩（明确写死）
+
+**允许验证（可以声称）**：
+
+| # | 能力 |
+|---|---|
+| 1 | Coordinator 正常运行期间的代际签发 |
+| 2 | PRE 正常运行期间的代际安装与单调递增 |
+| 3 | PRE 已安装新代际后拒绝旧代际操作 |
+| 4 | Executor 单独重启后进入 `NO_AUTH` |
+| 5 | Executor 未重新取得当前授权前，不允许执行操作 |
+| 6 | PRE 单独重启后进入 `UNINIT`，未重新安装有效代际前拒绝所有操作 |
+
+**不允许声称（OUT_OF_SCOPE，第一阶段）**：
+
+| # | 禁止声称的能力 | 标记 |
 |---|---|---|
-| `ISSUED` | 已签发，未确认 | "新代际已可下发" |
-| `PARTIAL` | 部分入口已装 | "部分入口已围栏，未装入口仍可能接受旧代际" |
-| `CONFIRMED` | 全部入口已装 | "在本节点 scope 内已完成代际隔离" |
+| 1 | Coordinator 重启后的代际连续性 | `OUT_OF_SCOPE:coordinator_restart` |
+| 2 | Coordinator 与 PRE 同时重启后的旧授权隔离 | `OUT_OF_SCOPE:dual_restart` |
+| 3 | PRE 丢失全部状态后，旧代际在跨进程场景中永不复活 | `OUT_OF_SCOPE:pre_state_loss` |
+| 4 | 真正的持久化崩溃恢复 | `OUT_OF_SCOPE:crash_recovery` |
+| 5 | 分布式环境下的全局 Fencing 保证 | `OUT_OF_SCOPE:distributed_fencing` |
+
+**一句话**：本阶段 Fencing 的保证是**单个 PRE 生命周期内**的单调性，不是**跨重启**的持久保证。任何"重启后旧授权一定失效"的说法，在本阶段都**没有证据**。
+
+### 3.3 重启后的状态矩阵
+
+| 对象 | 重启后状态 | 允许行为 | 禁止行为 |
+|---|---|---|---|
+| **Executor** | `NO_AUTH` | 重新获取当前授权（向 PRE 或 Coordinator 取 gen） | 使用重启前缓存的 Token |
+| **PRE** | `UNINIT` | 等待重新安装代际（`INSTALL(gen)`） | 在未初始化时接受任何操作 |
+| **Coordinator** | **本阶段不验证重启连续性** | 正常运行期间签发代际 | 宣称重启后代际仍连续 |
+| **Ledger** | 空白新实例 | 新仿真周期内记录事件 | 宣称能恢复旧账本 |
+
+补充四条：
+
+1. PRE 重启后必须先完成有效代际安装，**才允许**接受操作；
+2. PRE 在 `UNINIT` 状态下必须 **fail-closed**（拒绝一切，不是"默认放行"）；
+3. Coordinator 与 PRE 同时重启的情形**不纳入**本阶段验证；
+4. 若未来要验证跨重启 Fencing，必须单独设计**可信启动世代**（trusted boot generation）、持久化代际、或其他能防旧授权复活的机制——本阶段不做。
+
+### 3.4 三种状态变化必须严格区分
+
+| 概念 | 做法 | 是什么 | **不是什么** |
+|---|---|---|---|
+| **① 模块状态重置** | `reset_module(name)` 清字段回初始态 | 模拟"模块忘掉了自己的状态" | ❌ 崩溃恢复 |
+| **② 模块冻结与恢复** | 冻结若干 tick 再解冻 | 模拟"失联/阻塞" | ❌ 进程退出 |
+| **③ 进程退出与重新启动** | 引擎进程结束再起，全状态归零 | 真正的崩溃（但**没有恢复**） | ❌ 可恢复的有状态重启 |
+
+**两条禁令**：
+
+- 不得把 `reset_module()` 的**状态清空**描述为完整崩溃恢复；
+- 不得把 Executor 的 `NO_AUTH` 行为**扩大解释**为 Coordinator / PRE 的跨重启安全保证。
 
 ---
 
-## 4. Fencing Barrier 的生效条件
+## 4. 正常路径（与 014 前一致，未改动）
 
-**barrier 是入口本地的属性，不是全局属性。**
+### 4.1 两阶段安装
 
 ```
-入口 E 的 barrier 生效 ⇔ E.max_accepted_gen = G
-生效后的行为：
-  收到任何携带 gen < G 的操作 → 拒绝（reason="fenced"）
-  收到 gen = G 且未过期        → 接受
-  收到 gen > G                 → 先执行安装流程（§3 阶段 B），再按新 G 判定
+阶段 A 签发（Coordinator）：gen = current+1；推送 INSTALL(gen, token)
+阶段 B 安装（每个 PRE）：if gen > max_accepted_gen: 置 max_accepted_gen=gen；回 ACK
+阶段 C 确认：全部 ACK → CONFIRMED；超时未齐 → PARTIAL（不得宣称围栏完成）
 ```
 
-**关键**：入口一旦升到 `G`，**永不回退**。这是"旧代际不能复活"的唯一保证。
+### 4.2 Barrier 生效条件
 
----
+```
+PRE 的 barrier 生效 ⇔ PRE.max_accepted_gen = G
+生效后：gen < G → 拒绝(fenced)；gen = G 且未过期 → 接受；gen > G → 先安装再判
+```
 
-## 5. 部分入口不可达
+**单调性范围**：`max_accepted_gen` 在**该 PRE 的本次生命周期内**只增不减。
+
+### 4.3 部分入口不可达
 
 | 情形 | 处理 |
 |---|---|
-| scope 内某入口持续不可达 | Coordinator 状态停在 `PARTIAL`，**不得**宣称围栏完成 |
-| 不可达入口仍持有旧 `max_accepted_gen` | 它**仍可能接受旧代际操作** → 这是真实风险，必须显式记录 |
-| 兜底 | 旧代际 Token 的 `expires_us` 到点自然失效（时间兜底，非围栏） |
-| 恢复后 | 不可达入口上线，先执行安装流程，再对账（与 Ledger `RECONCILE` 联动） |
+| scope 内某入口持续不可达 | Coordinator 停在 `PARTIAL`，不得宣称围栏完成 |
+| 不可达入口仍持旧 `max_accepted_gen` | 它**仍可能接受旧代际** → 真实风险，必须记录 |
+| 兜底 | 旧 Token 的 `expires_us` 到点自然失效（时间兜底，不是围栏） |
 
-**明确的能力边界**：
+### 4.4 旧代际在途操作
 
-- 能做到：**已安装入口**上的旧代际一定被拒；
-- 做不到：**未安装入口**上的旧代际被拒（只能靠过期）。
-
----
-
-## 6. 旧代际在途操作
-
-| 时刻 | 操作携带的 gen | 结果 |
+| 时刻 | 携带 gen | 结果 |
 |---|---|---|
-| 入口已升到 G | `gen == G`，未过期 | 接受 |
-| 入口已升到 G | `gen < G` | **拒绝**（`fenced`），即使未过期 |
-| 入口已升到 G | `gen > G` | 先安装，再按新 G 判定 |
-| 入口未升（仍在 G−1） | `gen == G−1` | **接受**（这是 PARTIAL 状态下的真实风险） |
-
-**在途操作的定义**：已签发、尚未送达入口的操作。它们不会因为"新代际已签发"而自动失效——这正是第一公理要防的误判。
+| PRE 已升到 G | `gen == G`，未过期 | 接受 |
+| PRE 已升到 G | `gen < G` | **拒绝**（`fenced`），即使未过期 |
+| PRE 已升到 G | `gen > G` | 先安装，再按新 G 判 |
+| PRE 未升 | `gen == G−1` | **接受**（PARTIAL 下的真实风险） |
 
 ---
 
-## 7. Executor 重启后的授权恢复
+## 5. 场景清单 F1–F7（014 新增，设计级）
 
-Executor **无持久状态**（与 Ledger 一致）。因此重启后：
+每个场景给：初始状态 / 触发 / 预期状态 / 允许行为 / 禁止行为 / 需记录的 trace / 断言。
 
-```
-1. Executor 状态 = NO_AUTH（无任何授权）
-2. 向入口查询 current_gen（或向 Coordinator 拉取）
-3. 拿到 gen = G 后，才可携带 G 发起操作
-4. 在拿到 G 之前：**任何操作都不发**（fail-closed）
-5. 若入口不可达且 Coordinator 不可达 → 保持 NO_AUTH，人工介入
-```
+### F1 正常代际升级
 
-**不得做的事**：拿"重启前记得的 token"继续用。Executor 不应缓存 token 到可跨进程存活的介质。
+| 项 | 内容 |
+|---|---|
+| 初始 | `current_gen=4`（CONFIRMED），PRE.max_accepted=4 |
+| 触发 | Coordinator 签发 gen=5；PRE 收 `INSTALL(5)` 并 ACK |
+| 预期 | Coordinator=`CONFIRMED(5)`；PRE.`max_accepted=5` |
+| 允许 | 携带 gen=5 且未过期的操作 |
+| 禁止 | 携带 gen=4 的操作 |
+| trace | `fence.issue(5)`、`fence.install(entry,5)`、`fence.ack(entry,5)`、`fence.confirmed(5)` |
+| 断言 | `confirmed == 5` 且 `entry.max_accepted == 5` |
+
+### F2 部分入口未 ACK → PARTIAL
+
+| 项 | 内容 |
+|---|---|
+| 初始 | scope={entry:a, entry:b}，均 `max_accepted=4` |
+| 触发 | 签发 5；a 安装并 ACK；b 不可达 |
+| 预期 | Coordinator=`PARTIAL(5)`；a=5；b=4 |
+| 允许 | 宣称"a 已围栏" |
+| 禁止 | 宣称"全节点已围栏" |
+| trace | `fence.partial(5, missing=[b])` |
+| 断言 | 状态 == PARTIAL 且 missing 非空 |
+
+### F3 已安装入口拒绝旧代际
+
+| 项 | 内容 |
+|---|---|
+| 初始 | PRE.max_accepted=5 |
+| 触发 | 一条 gen=4、`expires` 未到的操作 |
+| 预期 | 拒绝，reason=`fenced` |
+| 允许 | 拒绝 |
+| 禁止 | 接受（哪怕 token 没过期） |
+| trace | `op.reject(fenced, gen=4, max_accepted=5)` |
+| 断言 | 被拒数 +1，且未发生任何 ATTEMPT 下发 |
+
+### F4 Executor 重启 → NO_AUTH
+
+| 项 | 内容 |
+|---|---|
+| 初始 | Executor `AUTH(5)` |
+| 触发 | `reset_module(executor)`（**状态重置，非崩溃恢复**） |
+| 预期 | `NO_AUTH` |
+| 允许 | 向 PRE/Coordinator 取当前 gen |
+| 禁止 | 用重启前缓存的 Token 下发 |
+| trace | `exec.no_auth`、每条被丢指令 `exec.drop(no_auth)` |
+| 断言 | 取到 gen 前，下发次数 == 0 |
+
+### F5 PRE 重启 → UNINIT，拒绝操作
+
+| 项 | 内容 |
+|---|---|
+| 初始 | PRE `ACCEPTING(5)` |
+| 触发 | `reset_module(pre_entry)` |
+| 预期 | `UNINIT` |
+| 允许 | 等待 `INSTALL` |
+| 禁止 | 接受任何操作（**fail-closed**） |
+| trace | `entry.uninit`、`op.reject(entry_uninit)` |
+| 断言 | UNINIT 期间接受次数 == 0 |
+
+### F6 PRE 重新安装当前代际后才接受
+
+| 项 | 内容 |
+|---|---|
+| 初始 | PRE `UNINIT`，Coordinator `CONFIRMED(5)` |
+| 触发 | `INSTALL(5)` → ACK |
+| 预期 | `ACCEPTING(5)` |
+| 允许 | gen=5 的操作 |
+| 禁止 | gen<5 的操作 |
+| trace | `entry.install(5)`、`entry.ack(5)` |
+| 断言 | 首个被接受操作的 gen == 5 |
+
+### F7 Coordinator 重启连续性
+
+| 项 | 内容 |
+|---|---|
+| 初始 | Coordinator `CONFIRMED(5)` |
+| 触发 | Coordinator 状态重置（`current_gen` 归 0） |
+| 预期 | **本阶段不验证** |
+| 允许 | 记录事实：`gen` 归零、与新会话不可比 |
+| 禁止 | **断言**"重启后旧代际仍失效"或"代际连续" |
+| trace | `fence.epoch_reset(old=5, new=0)` |
+| 断言 | 场景标记 `OUT_OF_SCOPE:coordinator_restart`，检查器**跳过**而非判 PASS |
+
+**F7 的意义**：把"不知道"写成 `OUT_OF_SCOPE`，而不是让它默默通过。
 
 ---
 
-## 8. 网络分区下的旧授权隔离
+## 6. 与 Ledger 的关联
 
-```
-分区前：gen=5，入口 E 已接受 5
-分区：Coordinator 与 E 断开；另一侧 Coordinator 升到 gen=6
-分区期间：
-  · E 仍接受 gen=5（它没收到 6）
-  · 新侧的操作带 gen=6 → E 拒绝（gen>max_accepted，需安装流程，但装不上）
-  · 旧侧若还有 gen=5 的操作 → E 接受          ← 风险窗口
-恢复：
-  · E 收到 INSTALL(6) → max_accepted=6 → gen=5 的操作全部被拒
-  · 对账（Ledger RECONCILE）确认分区期间的真实消费
-```
-
-**这条必须承认**：分区期间，**旧授权在未升级入口上仍然可用**。围栏只能在"入口能收到新代际"时生效。所以"分区安全"的准确表述是：
-
-> 分区期间旧授权可能仍被未升级入口接受；围栏在入口升级后立即生效，且**永不回退**。
-
----
-
-## 9. 与 Ledger 的关联
-
-每条 Ledger 事件都带 `gen`（见 Ledger SPEC §2.1）。关联规则：
+每条 Ledger 事件都带 `gen`（Ledger SPEC §2.1）。
 
 | 规则 | 内容 |
 |---|---|
-| **L-F1** | `RESERVE` 的 `gen` 必须是 Coordinator 当前 `CONFIRMED` 或 `ISSUED` 的代际（PARTIAL 需标注） |
-| **L-F2** | `CONSUME` 的 `gen` 不得低于其 `RESERVE` 的 `gen`（C5） |
-| **L-F3** | 若某事件的 `gen` 小于**该资源入口**的 `max_accepted_gen`，该事件在重建时标记 `replay_anomaly`（说明当时入口本应拒绝它） |
-| **L-F4** | `RECONCILE` 必须携带 `gen`，且应为分区恢复后的当前代际 |
-| **L-F5** | Token 的 `token_id` 记入 `RESERVE` 事件的 `reason`/扩展字段，便于"这笔额度是谁授权的"可追 |
-
-**这解决了 Fencing 与 Ledger 的接缝**：账本不判断围栏，但它**记录了每笔额度由哪个代际授权**，因此事后可以查出"某笔消费是不是用了已被围栏的授权"。
+| **L-F1** | `RESERVE.gen` 必须是当前 `CONFIRMED`（或 `PARTIAL`，需标注）代际 |
+| **L-F2** | `CONSUME.gen` ≥ 其 `RESERVE.gen`（Ledger C5） |
+| **L-F3** | 若事件 `gen` < 该 PRE 的 `max_accepted_gen`，重建时标 `replay_anomaly` |
+| **L-F4** | `RECONCILE` 携带 `gen`，应为恢复后的当前代际 |
+| **L-F5** | `token_id` 写入 `RESERVE` 扩展字段，保证"这笔额度由谁授权"可追 |
 
 ---
 
-## 10. 关键状态转换（三个对象）
+## 7. 关键状态转换
 
-### 10.1 Coordinator 的代际状态
+### 7.1 Coordinator
 
 ```
 IDLE ──issue──▶ ISSUED ──全 ACK──▶ CONFIRMED
-                   │                    │
-                   └──部分 ACK/超时──▶ PARTIAL ──补齐 ACK──▶ CONFIRMED
-CONFIRMED ──issue（新一轮）──▶ ISSUED(gen+1)
+                   └──部分/超时──▶ PARTIAL ──补齐──▶ CONFIRMED
+CONFIRMED ──新签发──▶ ISSUED(gen+1)
+状态重置 ──▶ IDLE（gen=0，标记 epoch_reset，不宣称连续）
 ```
 
-### 10.2 入口（PRE）的本地状态
+### 7.2 PRE
 
 ```
-UNINIT ──INSTALL(G)──▶ ACCEPTING(G)
-ACCEPTING(G) ──INSTALL(G+1)──▶ ACCEPTING(G+1)     （单调，不回退）
-ACCEPTING(G) ──收到 gen<G 操作──▶ 拒绝（状态不变）
+UNINIT ──INSTALL(G)──▶ ACCEPTING(G)      （单调，不回退）
+ACCEPTING(G) ──INSTALL(G+1)──▶ ACCEPTING(G+1)
+ACCEPTING(G) ──重启──▶ UNINIT            （**回退到未初始化**，这是关键）
 ```
 
-### 10.3 Executor 的授权状态
+### 7.3 Executor
 
 ```
-NO_AUTH ──取到 gen G──▶ AUTH(G)
+NO_AUTH ──取到 G──▶ AUTH(G)
 AUTH(G) ──token 过期──▶ NO_AUTH
-AUTH(G) ──收到 INSTALL(G+1) 或入口升代──▶ AUTH(G+1)
+AUTH(G) ──入口升代──▶ AUTH(G+1)
 重启 ──▶ NO_AUTH（无条件）
 ```
 
 ---
 
-## 11. 数值示例
+## 8. 数值示例
 
-**E1 正常升级**
-```
-gen=4 CONFIRMED，入口 E 的 max_accepted=4
-Coordinator 签发 gen=5 → ISSUED
-E 收到 INSTALL(5) → max_accepted=5，ACK
-全部入口 ACK → CONFIRMED(5)
-此后：gen=4 的操作 → 拒（fenced）；gen=5 且未过期 → 接受
-```
+**E1 正常升级**：gen=4→5，全 ACK，`CONFIRMED(5)`；gen=4 操作被拒。
 
-**E2 部分不可达**
-```
-scope={entry:a, entry:b}；a 已装 5，b 不可达
-状态 = PARTIAL(5)
-宣称：a 上旧代际被拒；**b 上旧代际仍可能被接受**（只能等过期）
-```
+**E2 部分不可达**：`PARTIAL(5)`；a 已围栏、b 未围栏（旧代际在 b 上仍可能被接受）。
 
-**E3 旧代际在途**
-```
-t=1000 签发 gen=5；t=1010 一条 gen=4 的操作到达 a
-a 的 max_accepted=5 → 拒绝(fenced)，即使该 token 的 expires=2000
-```
+**E3 旧代际在途**：t=1010 一条 gen=4 操作到 a（`max_accepted=5`）→ 拒绝，即使 `expires=2000`。
 
-**E4 Executor 重启**
-```
-Executor 崩溃重启 → NO_AUTH
-未取到 gen 前，Planner 下发的指令一律不发 → trace 记 `no_auth_drop`
-取到 gen=5 → AUTH(5)，恢复执行
-```
+**E4 Executor 重启**：`NO_AUTH`；取到 5 前下发次数 0。
 
-**E5 分区**
-```
-分区期间 b 停在 4；旧侧 gen=4 的操作在 b 上被接受（风险窗口）
-恢复后 b 装 5 → 之后 gen=4 全拒；Ledger RECONCILE 修正 b 侧的真实消费
-```
+**E5 分区**：b 停在 4，旧侧 gen=4 在 b 上被接受（风险窗口）；恢复后装 5，此后全拒。
+
+**E6（014 新增）PRE 重启**：`ACCEPTING(5)` → `UNINIT` → 拒绝一切 → `INSTALL(5)` → `ACCEPTING(5)`。全程 `gen<5` 从未被接受过。
 
 ---
 
-## 12. 保证边界（不得夸大）
+## 9. 保证边界（014 收紧）
 
 | 保证 | 不保证 |
 |---|---|
-| 入口升级后，旧代际**永不**被该入口接受 | 未升级入口上的旧代际会被拒（只能等过期） |
-| Executor 重启后**不会**带着旧授权运行 | 重启后立即可用（需先取 gen） |
-| Ledger 记录了每笔额度的授权代际 | 代际判断本身（那是入口的职责） |
-| 分区恢复后可通过安装+对账收敛 | 分区期间无任何越权（不可能保证） |
+| 单个 PRE 生命周期内，升级后旧代际**永不**被该 PRE 接受 | **重启后**旧代际会被拒（PRE 回 UNINIT，需要重新安装；这不是"围栏"，是"未初始化拒绝"） |
+| Executor 重启后进入 `NO_AUTH` 且 fail-closed | Coordinator 重启后代际连续 |
+| Ledger 记录每笔额度的授权代际 | 跨进程/持久化场景下的全局 Fencing |
+| 部分入口未 ACK 时状态为 `PARTIAL` | 分区期间无越权（不可能保证） |
+
+**明确声明**：本阶段**没有**验证 Coordinator 重启后的代际连续性，也**没有**验证 Coordinator 与 PRE 同时重启的场景。这两项标记 `OUT_OF_SCOPE`，不得用单节点状态重置代替。
 
 ---
 
-## 13. 与现有代码的关系
+## 10. 与现有代码的关系
 
-| 现有 | 位置 | 现状 | 本设计需要 |
+| 现有 | 位置 | 现状 | 需要 |
 |---|---|---|---|
-| `Arbiter` 令牌（`mac` / `expires` / `holder`） | `modules.py` | **有**，但**无代际** | 加 `gen` 字段；`verify()` 增加代际比较 |
-| `Executor` 二次校验 | `modules.py` | **有**（`_on_cmd` + `_on_verify`） | 增加"本地 `max_accepted_gen`"与 `NO_AUTH` 初始态 |
-| 受保护资源入口 | **不存在** | — | 新建对象（见最小仿真模型） |
-| 代际签发 | **不存在** | — | 新建（可挂在现有 `Orchestrator` 上） |
+| `Arbiter` 令牌（`mac`/`expires`/`holder`） | `modules.py` | 有，**无代际** | 加 `gen`；`verify()` 增加代际比较 |
+| `Executor` 二次校验 | `modules.py` | 有 | 增加 `NO_AUTH` 初始态与 `max_accepted_gen` |
+| 受保护入口 | **不存在** | — | 新建对象 |
+| 代际签发 | **不存在** | — | 新建（可挂 `Orchestrator`） |
 
-**注意**：`Arbiter` 令牌体系属既有基线，**不得改其语义**（execution 授权）。Fencing 是**另一层**（资源/会话代际），二者不是同一个东西，不要合并。
+**不得合并**：`Arbiter` 令牌 = **执行授权**（既有基线，I1–I6 已验证）；Fencing `gen` = **会话/资源代际**。二者正交。
 
 ---
 
-## 14. 未决
+## 11. 未决
 
 | # | 事项 | 影响 |
 |---|---|---|
-| D23 | `mac` 的密钥来源（现有 `Arbiter._mac` 用何密钥需核） | 若为常量，则 token 可伪造，Fencing 只防误用不防攻击 |
-| D24 | 多入口时"全 ACK"是否要求全票还是多数 | 决定 `CONFIRMED` 的判据 |
-| D25 | 分区期间的 `PARTIAL` 状态是否允许继续签发业务授权 | 影响风险窗口大小 |
-| D26 | Executor 取 gen 的优先级：入口 vs Coordinator | 决定分区下的可用性 |
+| D23 | `mac` 的密钥来源 | 若为常量，token 可伪造 |
+| D24 | 多入口时"全 ACK"是全票还是多数 | `CONFIRMED` 判据 |
+| D25 | `PARTIAL` 期间是否允许继续签发业务授权 | 风险窗口大小 |
+| D26 | Executor 取 gen 的优先级：PRE vs Coordinator | 分区可用性 |
+| **D32** | PRE 重启后是否允许"自上而下"重新安装（Coordinator 主动推 vs PRE 主动拉） | 决定 UNINIT 持续时间 |
+| **D33** | 未来跨重启 Fencing 的"可信启动世代"由谁提供 | 决定是否要引持久化 |

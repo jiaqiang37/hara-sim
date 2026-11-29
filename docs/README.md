@@ -29,6 +29,7 @@ docs/
 | 轮次 | 文件 | 内容 |
 |---|---|---|
 | 011–013 | [`packages/011-013-20261129.md`](packages/011-013-20261129.md) | 工程审计 · 就绪度 · 未解决问题 · 基线冻结 · Ledger 规格 · Fencing 规格 · 最小仿真模型 · 冲突清单 · Git 初始化（9 份合一，2150 行） |
+| **014** | [`packages/014-20261129.md`](packages/014-20261129.md) | **Ledger 幂等协议 + Fencing 重启语义**（5 份合一，1661 行）—— 修订前一份包里的这两份规格，历史版本见 011–013 包 |
 
 ## 规格与审计（单份）
 
@@ -38,10 +39,11 @@ docs/
 | [simulation-readiness.md](specs/simulation-readiness.md) | 就绪度：可复用资产、须补能力、推荐最小范围 |
 | [open-issues.md](specs/open-issues.md) | 未解决问题 P0/P1/P2（带依据与处理时机） |
 | [baseline-freeze.md](specs/baseline-freeze.md) | 基线冻结：哈希清单 + 50 测试 + 32 场景 trace_hash |
-| [resource-ledger-spec.md](specs/resource-ledger-spec.md) | Resource Ledger 详细设计（五量守恒、六类事件、幂等、检查器、数值例） |
-| [fencing-spec.md](specs/fencing-spec.md) | Fencing 详细设计（三权威、两阶段安装、barrier、分区边界） |
-| [minimum-simulation-model.md](specs/minimum-simulation-model.md) | 最小仿真对象模型（六对象、能验/不能验） |
-| [design-conflicts.md](specs/design-conflicts.md) | 设计冲突 D1/D2/D6/D9/D17–D19 + 三条跨项硬约束 |
+| [resource-ledger-spec.md](specs/resource-ledger-spec.md) | Resource Ledger 详细设计 **（014 修订：三 ID 职责 / 一次动作一键 / TRANSFER 原子 / C1–C10）** |
+| [fencing-spec.md](specs/fencing-spec.md) | Fencing 详细设计 **（014 修订：范围收缩 / 重启矩阵 / F1–F7）** |
+| [minimum-simulation-model.md](specs/minimum-simulation-model.md) | 最小仿真对象模型 **（014 修订：§6.5 范围收缩与 OUT_OF_SCOPE）** |
+| [design-conflicts.md](specs/design-conflicts.md) | 设计冲突 **（014 修订：D1–D19 未解决，新增 D30–D33）** |
+| [protocol-revision-014.md](specs/protocol-revision-014.md) | **014 协议修订记录**：原始表现 / 前后差异 / 理由 / 未解决边界 / 未实施 |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
 

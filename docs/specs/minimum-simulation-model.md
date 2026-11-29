@@ -148,6 +148,31 @@
 
 ---
 
+## 6.5 014 修订：Fencing 验证范围收缩（必须与 §6 一起读）
+
+本节由指令 014 追加，用于闭合"全部状态易失"与"代际永不回退"的冲突。
+
+| 允许验证（可声称） | 不允许声称（`OUT_OF_SCOPE`） |
+|---|---|
+| Coordinator 运行期签发 | `OUT_OF_SCOPE:coordinator_restart` —— 重启后代际连续 |
+| PRE 运行期安装且单调递增 | `OUT_OF_SCOPE:dual_restart` —— Coordinator 与 PRE 同时重启 |
+| PRE 装新代际后拒旧代际 | `OUT_OF_SCOPE:pre_state_loss` —— PRE 丢状态后旧代际永不复活 |
+| Executor 重启后 `NO_AUTH` | `OUT_OF_SCOPE:crash_recovery` —— 真正持久化崩溃恢复 |
+| Executor 未取授权前不执行 | `OUT_OF_SCOPE:distributed_fencing` —— 分布式全局围栏 |
+| PRE 重启后 `UNINIT` 且 fail-closed | 上述五项的一律不得用"单节点状态重置"替代验证 |
+
+**三种状态变化必须分开命名**（详见 `HARA-FENCING-SPEC.md` §3.4）：
+
+| 做法 | 准确说法 | 禁止说法 |
+|---|---|---|
+| `reset_module()` 清字段 | 模块状态重置 | "崩溃恢复" |
+| 冻结若干 tick 再解冻 | 模拟失联 | "进程退出" |
+| 进程退出再启动 | 真正的崩溃（无恢复） | "可恢复重启" |
+
+**检查器行为**：标记为 `OUT_OF_SCOPE` 的场景必须**跳过判定**（既不能 PASS 也不能 FAIL），并在结果里显式列出跳过原因。不得让它"默默通过"。
+
+---
+
 ## 7. 第一阶段场景清单（建议，不实施）
 
 | 编号 | 场景 | 期望 |
