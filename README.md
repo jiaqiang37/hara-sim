@@ -57,7 +57,7 @@ python tests/run_tests.py                                        # 独立性 + �
 
 ---
 
-## 1.6 部署（kyauo6767.cn）
+## 1.6 部署（example.com）
 
 ```powershell
 python tools/build_viz.py --dist
@@ -84,14 +84,14 @@ sudo cp -r /tmp/hara-dist/* /var/www/hara-sim/
 
 # 2) 账号（用户名 hara，密码自己定）
 sudo apt install -y apache2-utils
-sudo htpasswd -c /etc/nginx/.htpasswd-hara hara
+sudo htpasswd -c /etc/nginx/.htpasswd-hara <USER>
 
-# 3) 站点配置：把 nginx.conf.example 里的 DOMAIN 换成 kyauo6767.cn
+# 3) 站点配置：把 nginx.conf.example 里的 DOMAIN 换成 example.com
 sudo cp nginx.conf.example /etc/nginx/conf.d/hara-sim.conf
 sudo nginx -t && sudo systemctl reload nginx
 
 # 4) 证书
-sudo certbot --nginx -d kyauo6767.cn
+sudo certbot --nginx -d example.com
 ```
 
 **一个前置条件**：如果服务器在中国大陆，域名要在 80/443 上对外服务必须先备案；
