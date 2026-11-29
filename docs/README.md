@@ -61,6 +61,7 @@ docs/
 | [protocol-revision-021.md](specs/protocol-revision-021.md) | **021 协议修订记录**：C14 排序掩盖问题 / 两阶段重建 / seq 原子分配 / D1 D2 同步 / 文档一致性 |
 | [protocol-revision-022.md](specs/protocol-revision-022.md) | **022 协议修订记录**：文档修正 / 实现要点 / 被负控制逼出的 C3a 缺陷 / 迁移接口 |
 | [ledger-test-report.md](specs/ledger-test-report.md) | **Ledger 第一阶段测试报告**：65 条明细、11 条负控制、未实现清单 |
+| [ledger-audit-external-20261129.md](specs/ledger-audit-external-20261129.md) | **外部独立审计原文**（Claude Opus 5.5，审计对象 commit `71b6d11`）：3 个 P0 + 5 个 P1 + 4 个 P2，**缺陷尚未修复** |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
 
