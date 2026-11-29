@@ -35,6 +35,13 @@ KIND_UNKNOWN = "MARK_UNKNOWN"
 KIND_RECONCILE = "RECONCILE"
 KIND_REJECTED = "REJECTED"
 
+# 029：允许进入 _apply 的业务事件类型白名单。
+# REJECTED 不在此列——它由 fold() 的拒绝分支处理，不经过 _apply。
+APPLICABLE_KINDS = frozenset({
+    KIND_RESERVE, KIND_CONSUME, KIND_RELEASE,
+    KIND_TRANSFER, KIND_UNKNOWN, KIND_RECONCILE,
+})
+
 CLS_BUSINESS = "BUSINESS"
 CLS_CONTEXT = "CONTEXT"
 CLS_CONFLICT = "ID_CONFLICT"
@@ -330,7 +337,15 @@ def _reconcile_precheck(d: Derived, e: Event, r: Reservation) -> tuple | None:
 
 
 def _apply(d: Derived, e: Event) -> bool:
-    """available 一律**累加**维护（023），不再事后重算。"""
+    """available 一律**累加**维护（023），不再事后重算。
+
+    029：类型合法性是**第一道**校验——未知 kind 必须在任何查找与写入之前拒绝，
+    否则会污染 events_by_res（有效业务溯源）。
+    """
+    if e.kind not in APPLICABLE_KINDS:
+        d.anomalies.append(("unknown_kind", e.event_id, e.kind))
+        return False
+
     if e.kind == KIND_RESERVE:
         rid = e.reservation_id or "?"
         if rid in d.reservations:

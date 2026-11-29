@@ -1289,6 +1289,101 @@ def test_028_failure_side_effects() -> None:
     check("25.17 实时 TRANSFER 超额同样被拒", live_tr.get("ok") is False, "拒绝", str(live_tr))
 
 
+# ---------------------------------------------------------------- 26 未知事件类型（029）
+def test_029_unknown_kind() -> None:
+    base = [ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", aid="A",
+               resource="cpu", pool="normal")]
+    baseline = fold(base, CAP)
+    snap_before = _state_of(baseline)
+    ev_ids_before = [x.event_id for x in baseline.events_by_res["res-1"]]
+
+    bad = ev(2, "UNKNOWN_KIND", op="K1", rid="res-1", qty=1, origin="R", aid="A",
+             resource="cpu", pool="normal")
+    d = fold(base + [bad], CAP)
+
+    check("26.1 Derived.ok 语义不变（顺序完好）", d.ok is True, "ok=True", str(d.ok))
+    check("26.2 未知类型不进 result_index", "K1" not in d.result_index,
+          "无 K1", str(sorted(d.result_index)))
+    check("26.3 未知类型进 not_applied", ("K1", bad.event_id) in d.not_applied,
+          "已记录", str(d.not_applied))
+    check("26.4 anomalies 含 unknown_kind",
+          any(a[0] == "unknown_kind" for a in d.anomalies), "有 unknown_kind",
+          str([a for a in d.anomalies if a[0] == "unknown_kind"]))
+    check("26.5 全状态快照不变（含 events_by_res 内容）", _state_of(d) == snap_before,
+          "与'不含该事件'完全相同",
+          "相同" if _state_of(d) == snap_before else "有差异")
+    check("26.6 events_by_res 内容逐条相同",
+          [x.event_id for x in d.events_by_res["res-1"]] == ev_ids_before,
+          "事件 ID 列表相同",
+          f"before={ev_ids_before} after={[x.event_id for x in d.events_by_res['res-1']]}")
+    check("26.7 合法 RESERVE 的有效溯源仍在",
+          len(d.events_by_res.get("res-1", [])) == 1
+          and d.events_by_res["res-1"][0].operation_id == "R",
+          "仅含 RESERVE(R)", str([x.operation_id for x in d.events_by_res.get("res-1", [])]))
+    check("26.8 未知类型不改六桶",
+          d.reservations["res-1"].buckets == (5, 0, 0, 0, 0, 0), "(5,0,0,0,0,0)",
+          str(d.reservations["res-1"].buckets))
+    check("26.9 未知类型不改池余额",
+          d.pool[("cpu", "normal")] == baseline.pool[("cpu", "normal")], "完全一致",
+          str(d.pool[("cpu", "normal")]))
+
+    # 26.10 未知类型 + 归属也错：类型校验先于归属（优先级已文档化）
+    bad2 = ev(2, "UNKNOWN_KIND", op="K2", rid="res-1", qty=1, origin="R", aid="B",
+              resource="bus", pool="safety")
+    d2 = fold(base + [bad2], CAP)
+    check("26.10 类型校验优先于归属校验",
+          any(a[0] == "unknown_kind" for a in d2.anomalies)
+          and not any(a[0] == "attribution_mismatch" for a in d2.anomalies),
+          "仅 unknown_kind",
+          str([a[0] for a in d2.anomalies]))
+
+    # 26.11 未知类型指向不存在的预留：仍是 unknown_kind（类型先于存在性）
+    bad3 = ev(2, "UNKNOWN_KIND", op="K3", rid="res-404", qty=1, origin="R", aid="A",
+              resource="cpu", pool="normal")
+    d3 = fold(base + [bad3], CAP)
+    check("26.11 类型校验先于预留存在性",
+          any(a[0] == "unknown_kind" for a in d3.anomalies)
+          and not any(a[0] == "event_without_reservation" for a in d3.anomalies),
+          "仅 unknown_kind", str([a[0] for a in d3.anomalies]))
+
+    # ---- 正控制：六类合法事件仍然进入溯源与索引 ----
+    chain = [
+        ev(1, KIND_RESERVE, op="A1", rid="res-1", qty=6, origin="A1", aid="A",
+           resource="cpu", pool="normal"),
+        ev(2, KIND_CONSUME, op="A2", rid="res-1", qty=1, origin="A1", aid="A",
+           resource="cpu", pool="normal"),
+        ev(3, KIND_RELEASE, op="A3", rid="res-1", qty=1, from_bucket="reserved",
+           origin="A1", aid="A", resource="cpu", pool="normal"),
+        ev(4, KIND_TRANSFER, op="A4", rid="res-1", qty=2, target="B", tgt_rid="res-2",
+           origin="A1", tgt_origin="A4", parent="res-1", aid="A",
+           resource="cpu", pool="normal"),
+        ev(5, KIND_UNKNOWN, op="A5", rid="res-1", qty=1, source_bucket="reserved",
+           ubid="ub-1", origin="A1", aid="A", resource="cpu", pool="normal"),
+        ev(6, KIND_RECONCILE, op="A6", rid="res-1", ubid="ub-1", uq=1, cq=1,
+           origin="A1", aid="A", resource="cpu", pool="normal"),
+    ]
+    d4 = fold(chain, CAP)
+    applied = {f"A{i}" for i in range(1, 7)}
+    check("26.12 六类合法事件全部 APPLIED",
+          all(a in d4.result_index and d4.result_index[a][1].startswith("APPLIED")
+              for a in applied),
+          "6/6 APPLIED", str(sorted(d4.result_index)))
+    src_ids = [x.operation_id for x in d4.events_by_res["res-1"]]
+    check("26.13 源预留溯源含全部六条（含 TRANSFER 作为目标创建事件）",
+          set(src_ids) >= {"A1", "A2", "A3", "A4", "A5", "A6"},
+          "含 A1..A6", str(src_ids))
+    check("26.14 目标预留也有转移事件溯源",
+          [x.operation_id for x in d4.events_by_res["res-2"]] == ["A4"],
+          "['A4']", str([x.operation_id for x in d4.events_by_res["res-2"]]))
+    check("26.15 合法链后 not_applied 为空", d4.not_applied == [], "[]", str(d4.not_applied))
+    chk = {i: ok for i, ok, _ in check_all(d4)}
+    check("26.16 合法链后检查器全通过", all(chk.values()), "全 ok",
+          str([i for i, o in chk.items() if not o]))
+    check("26.17 合法链六桶正确",
+          d4.reservations["res-1"].buckets == (1, 0, 2, 0, 1, 2),
+          "(1,0,2,0,1,2)", str(d4.reservations["res-1"].buckets))
+
+
 def main() -> int:
     print("=" * 70)
     print("Resource Ledger 独立测试（第一阶段：消耗型 cpu/bus）")
@@ -1301,7 +1396,7 @@ def main() -> int:
                test_025_no_false_applied, test_025_origin_strict, test_025_reject_gen,
                test_025_c6_all_classes, test_026_attribution_fold, test_026_pool_negative,
                test_026_live_rebuild_attribution, test_027_reconcile_guards,
-               test_028_failure_side_effects):
+               test_028_failure_side_effects, test_029_unknown_kind):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print("\n" + "=" * 70)

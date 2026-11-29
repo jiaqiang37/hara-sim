@@ -47,7 +47,8 @@ docs/
 | **025** | [`packages/025-20261129.md`](packages/025-20261129.md) | **重建结果与审计完整性修复**—— 虚假 APPLIED、C4 精确继承、拒绝保留原始 gen、C6 三类、122 条测试 |
 | **026** | [`specs/protocol-revision-026.md`](specs/protocol-revision-026.md) | **重建路径归属校验 + 池级负值检查 C2b** —— 173 条测试 |
 | **027** | [specs/protocol-revision-027.md](specs/protocol-revision-027.md) | **RECONCILE 重建路径守卫** —— _reconcile_precheck 前置于写入、215 条测试 |
-| **028** | [specs/protocol-revision-028.md](specs/protocol-revision-028.md) | **通用失败路径副作用修复**（RELEASE/TRANSFER/MARK_UNKNOWN 前置校验）—— 271 条测试。**当前最新** |
+| **028** | [specs/protocol-revision-028.md](specs/protocol-revision-028.md) | **通用失败路径副作用修复**（RELEASE/TRANSFER/MARK_UNKNOWN 前置校验）—— 271 条测试 |
+| **029** | [specs/protocol-revision-029.md](specs/protocol-revision-029.md) | **未知事件类型失败副作用修复**（类型白名单前置于有效溯源写入）—— 288 条测试。**当前最新** |
 
 ## 规格与审计（单份）
 
@@ -78,6 +79,7 @@ docs/
 | [ledger-test-report-025.md](specs/ledger-test-report-025.md) | **测试报告（025）**：122 条明细、新增 21 条、回归 50 条 |
 | [ledger-test-report-027.md](specs/ledger-test-report-027.md) | **测试报告（027）**：215 条、RECONCILE 组 39 条、回归 50 条 |
 | [ledger-test-report-028.md](specs/ledger-test-report-028.md) | **测试报告（028）**：271 条、组 25 共 52 条、回归 50 条 |
+| [ledger-test-report-029.md](specs/ledger-test-report-029.md) | **测试报告（029）**：288 条、组 26 共 17 条、回归 50 条 |
 | [ledger-audit-external-20261129.md](specs/ledger-audit-external-20261129.md) | **外部独立审计原文**（Claude Opus 5.5，审计对象 commit `71b6d11`）：3 个 P0 + 5 个 P1 + 4 个 P2，**缺陷尚未修复** |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
