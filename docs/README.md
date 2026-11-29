@@ -34,7 +34,8 @@ docs/
 | **016** | [`packages/016-20261129.md`](packages/016-20261129.md) | **Ledger 协议闭合**（4 份合一，1442 行）—— 五桶恒等式、RECONCILE/指纹/UNKNOWN/TRANSFER/REJECTED 全闭合 |
 | **017** | [`packages/017-20261129.md`](packages/017-20261129.md) | **不变量修复**（4 份合一，1454 行）—— 第六桶 `transferred_out_total`、三索引重建、指纹只含调用方输入 |
 | **018** | [`packages/018-20261129.md`](packages/018-20261129.md) | **C4 溯源闭合 + gen 语义**（4 份合一，1508 行）—— 两种创建来源、两类拒绝 |
-| **019** | [`packages/019-20261129.md`](packages/019-20261129.md) | **上下文拒绝重建 + TRANSFER 溯源/代际**（4 份合一，1504 行）—— 三分类拒绝、四条日志、双来源字段、C5a–c。**当前最新** |
+| **019** | [`packages/019-20261129.md`](packages/019-20261129.md) | **上下文拒绝重建 + TRANSFER 溯源/代际**（4 份合一，1504 行）—— 三分类拒绝、四条日志、双来源字段、C5a–c |
+| **020** | [`packages/020-20261129.md`](packages/020-20261129.md) | **拒绝分类统一 + 事件顺序权威化**（4 份合一，1573 行）—— `ledger_seq`、C14。**当前最新** |
 
 ## 规格与审计（单份）
 
@@ -54,6 +55,7 @@ docs/
 | [protocol-revision-017.md](specs/protocol-revision-017.md) | **017 协议修订记录**：016 三处矛盾 / 第六桶 / 三索引 / 字段来源标注 |
 | [protocol-revision-018.md](specs/protocol-revision-018.md) | **018 协议修订记录**：C4 与 TRANSFER 矛盾原文 / 两种创建来源 / 四组案例 / gen 与两类拒绝（已被 019 取代） |
 | [protocol-revision-019.md](specs/protocol-revision-019.md) | **019 协议修订记录**：拒绝三分类与四条日志 / TRANSFER 双来源字段 / C5a–c / R5–R10 六组测试 |
+| [protocol-revision-020.md](specs/protocol-revision-020.md) | **020 协议修订记录**：id_conflict 双重归属原文 / 三类互斥 / ledger_seq 八条规则 / O1–O5、B1–B4 |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
 

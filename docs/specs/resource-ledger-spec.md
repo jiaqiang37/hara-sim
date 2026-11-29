@@ -106,7 +106,8 @@ qty == reserved_remaining + occupied_remaining + consumed_total
 ```python
 @dataclass(frozen=True)
 class Event:
-    event_id: str                 # LEDGER_GENERATED
+    event_id: str                 # LEDGER_GENERATED，全局唯一标识；**不承担排序语义**
+    ledger_seq: int               # 020 新增：LEDGER_GENERATED，严格单调递增，**重建的唯一权威顺序**
     operation_id: str             # CALLER_INPUT
     fingerprint: str              # LEDGER_COMPUTED（由 CALLER_INPUT 字段算出）
     kind: str
@@ -416,8 +417,17 @@ fingerprint = sha256(fp_input.encode("utf-8")).hexdigest()
 
 | 类别 | 判据 | 是否进 `result_index` | 重试行为 |
 |---|---|---|---|
-| **业务拒绝** | `insufficient` / `invalid_qty` / `pool_denied` / `over_consume` / `over_release` / `illegal_source` / `no_unknown_to_reconcile` / `id_conflict` | ✅ 进（这是"意图被裁过"的结论） | 返回**同一拒绝** |
-| **上下文拒绝** | `stale_gen` / `gen_expired` / `rate_limited` / `coordinator_unavailable` | ❌ **不进** | 换新 gen 后**正常执行**（意图未被裁） |
+| **业务拒绝 BUSINESS** | `insufficient` / `invalid_qty` / `pool_denied` / `over_consume` / `over_release` / `illegal_source` / `no_unknown_to_reconcile` | ✅ 进 | 返回**同一拒绝** |
+| **操作冲突 ID_CONFLICT** | `id_conflict` | ❌ **不进**（归 `conflict_log`） | 不覆盖原结果 |
+| **上下文拒绝 CONTEXT** | `stale_gen` / `gen_expired` / `rate_limited` / `coordinator_unavailable` | ❌ **不进** | 换新 gen 后**正常执行** |
+
+**020 更正**：018/019 的 BUSINESS 列表里**混入了 `id_conflict`**（见 §8.2 又把它单列）。三类**互斥**，`id_conflict` **只属 ID_CONFLICT**：
+
+| 类 | 唯一归属日志 | 是否固化业务结果 |
+|---|---|---|
+| BUSINESS | `result_index` | ✅ 固化首次业务拒绝 |
+| CONTEXT | `context_log` | ❌ 不固化（意图未被裁） |
+| ID_CONFLICT | `conflict_log` | ❌ 不固化（原操作已有结果） |
 
 #### 7.5.3 四条规则
 
@@ -502,7 +512,13 @@ def rebuild(events):
     state = empty_state()
     result_index, context_log, conflict_log, anomalies = {}, [], [], []
 
-    for e in sorted(events, key=(at_us, event_id)):
+    for e in sorted(events, key=lambda x: x.ledger_seq):   # 020：按 ledger_seq，不按 at_us/event_id
+        if e.ledger_seq != expected_seq:                   # 020：seq 必须从 1 起连续
+            anomalies.append(("ledger_seq_gap_or_dup", e.ledger_seq, expected_seq))
+            expected_seq = e.ledger_seq + 1                # 继续处理但整体判 FAIL
+            seq_broken = True
+        else:
+            expected_seq += 1
         if e.kind == "REJECTED":
             cls = e.rejection_class
             if cls == "ID_CONFLICT":
@@ -527,7 +543,112 @@ def rebuild(events):
     return state, result_index, context_log, conflict_log, anomalies
 ```
 
-**顺序保证**：事件按 `(at_us, event_id)` 排序。上下文拒绝发生在前、APPLIED 在后 → 索引此时为空 → APPLIED 正常生效；若人为构造出"APPLIED 后又出现上下文拒绝"，该拒绝只进 `context_log`，**不覆盖** `result_index`（`setdefault` 不适用，因为根本没走到那一步）。
+### 8.4 事件顺序：`ledger_seq` 是唯一权威（020）
+
+#### 8.4.1 为什么不能按 `(at_us, event_id)` 排序
+
+| 字段 | 语义 | 能否定序 |
+|---|---|---|
+| `at_us` | 仿真时间，**可重复**（同一时刻多条事件） | ❌ 同 `at_us` 内无法定序 |
+| `event_id` | 全局唯一标识（如 `ev-7f3a`） | ❌ 唯一 ≠ 有序（字符串序与追加序无关） |
+| **`ledger_seq`** | **Ledger 追加时生成的连续整数 1,2,3…** | ✅ **严格单调，等同追加顺序** |
+
+018/019 用 `sorted(key=(at_us, event_id))`，在同一 `at_us` 下靠 `event_id` 字典序兜底——**这是错的**：`ev-9` 可能晚于 `ev-10` 追加，排序结果与真实发生顺序相反，进而把"先拒后成"重建成"先成后拒"，业务结论翻转。
+
+#### 8.4.2 规则
+
+| # | 规则 |
+|---|---|
+| 1 | `ledger_seq` 由 **Ledger 生成**，调用方不得提供 |
+| 2 | 每条**成功追加**的事件获得唯一 `ledger_seq` |
+| 3 | 严格单调递增，从 1 开始，步长 1（不允许空洞） |
+| 4 | 重建**只按 `ledger_seq` 排序** |
+| 5 | `at_us` 保留为仿真时间，不再承担排序职责 |
+| 6 | `event_id` 只作唯一标识，**不要求有序** |
+| 7 | 重建必须检查：**重复序号 / 缺失序号 / 乱序**，任一违反 → `anomalies` + 整体判 **FAIL** |
+| 8 | 被拒操作同样占据一个 `ledger_seq`（它也追加了记录） |
+
+**关键约束**：重建**不得**自行重排出与原始追加顺序不同的业务结果。用 `ledger_seq` 定序即可保证这一点——因为 `ledger_seq` 就是追加顺序本身。
+
+#### 8.4.3 五组顺序案例（含 `result_index`、各日志、数量、判定）
+
+设初始 `P_n=80, reserved=0, consumed=0`；预留 `S` 已存在 `r=5`（`ledger_seq=1` 的 RESERVE 之外，本组只列后续事件）。
+
+**案例 O1：同一 `at_us`，CONTEXT_REJECTED → APPLIED**
+
+| 原始追加 | seq | at_us | 事件 | class |
+|---|---|---|---|---|
+| 1 | 10 | 500 | `CONSUME(O1,2)` | CONTEXT(`stale_gen`) |
+| 2 | 11 | 500 | `CONSUME(O1,2)` | —（APPLIED） |
+
+| 项 | 结果 |
+|---|---|
+| 重建顺序 | 10 → 11（同 O1，seq 决定） |
+| `result_index` | `O1 = APPLIED:ev-11` |
+| `context_log` | 1 条（seq 10） |
+| 数量 | `consumed = 2`（只算一次） |
+| 判定 | **PASS** |
+
+若错误地按 `(at_us, event_id)` 且 `ev-11 < ev-10`（字典序），顺序会颠倒 → 先 APPLIED 后 CONTEXT → 仍 PASS 但日志语义错。**用 seq 就没有这个问题。**
+
+**案例 O2：同一 `at_us`，APPLIED → 重复请求**
+
+| 原始追加 | seq | at_us | 事件 |
+|---|---|---|---|
+| 1 | 20 | 700 | `CONSUME(O2,2)` APPLIED |
+| 2 | 21 | 700 | `CONSUME(O2,2)` 同指纹重试 |
+
+| 项 | 结果 |
+|---|---|
+| `result_index` | `O2 = APPLIED:ev-20`（首次） |
+| `anomalies` | 1 条 `duplicate_replay`（seq 21） |
+| 数量 | `consumed = 2` |
+| 判定 | **PASS** |
+
+**案例 O3：同一 `at_us`，APPLIED → ID_CONFLICT**
+
+| 原始追加 | seq | at_us | 事件 |
+|---|---|---|---|
+| 1 | 30 | 900 | `CONSUME(O3,2)` APPLIED |
+| 2 | 31 | 900 | `CONSUME(O3,3)` → `ID_CONFLICT` |
+
+| 项 | 结果 |
+|---|---|
+| `result_index` | `O3 = APPLIED:ev-30`（**未被覆盖**） |
+| `conflict_log` | 1 条（seq 31） |
+| 数量 | `consumed = 2` |
+| 判定 | **PASS** |
+
+**案例 O4：`ledger_seq` 重复**
+
+| 原始追加 | seq | 事件 |
+|---|---|---|
+| 1 | 40 | `CONSUME(O4,1)` APPLIED |
+| 2 | **40** | `CONSUME(O4,1)` APPLIED |
+
+| 项 | 结果 |
+|---|---|
+| `anomalies` | `ledger_seq_gap_or_dup(40, 41)` |
+| `result_index` | 只保留首个；第二条按 `anomalies` 处理 |
+| 数量 | `consumed = 1`（不重复） |
+| 判定 | **FAIL**（序号完整性破） |
+
+**案例 O5：`ledger_seq` 缺口 / 乱序**
+
+| 原始追加 | seq | 事件 |
+|---|---|---|
+| 1 | 50 | `CONSUME(O5,1)` APPLIED |
+| 2 | **52** | `CONSUME(O5,1)` APPLIED（缺 51） |
+
+| 项 | 结果 |
+|---|---|
+| `anomalies` | `ledger_seq_gap_or_dup(52, 51)` |
+| 数量 | `consumed = 1`（不重复） |
+| 判定 | **FAIL**（缺口说明有事件丢失或被篡改，账本不再可信） |
+
+**为什么缺口必须判 FAIL 而不是"跳过继续"**：缺一条 seq 意味着重建看到的世界与真实世界不同——任何从中推出的结论（守恒、幂等）都不再有保证。
+
+
 
 ### 8.3 四组重建测试（P0-2 要求）
 
@@ -564,6 +685,7 @@ def rebuild(events):
 | C11 | 同 op 指纹一致；异指纹 `ID_CONFLICT` | I3 | 异指纹当幂等 | PASS/FAIL |
 | C12 | RELEASE 来源合法（reserved/occupied） | 示例 A | `from=unknown` | PASS/FAIL |
 | C13 | UNKNOWN 只经 RECONCILE 退出 | 示例 C/D | 时间推进自减 | PASS/FAIL |
+| **C14** | **事件顺序完整性**：`ledger_seq` 从 1 起连续、唯一、严格递增；重建按它排序 | O1–O3 连续 | O4 重复 / O5 缺口 | PASS/FAIL |
 
 **C9 与 C3c 的关系**：C9 查"转移本身守恒"，C3c 查"源预留恒等"。016 的 bug 会先撞 C3c（源侧桶和小于 qty），C9 只看到"池级没变"因此**不报警**——这正是当初漏掉的原因，017 用 C3c 兜住。
 
@@ -593,3 +715,4 @@ def rebuild(events):
 | D36 | 指纹字段版本化策略（建议加字段即 `v2`） |
 | **D37** | `CLOSED_MIXED` 是否需要进一步拆成"转出+归还"的明细事件（当前只给终态标签） |
 | **D38**（018） | 拒绝分类表是否完备：新增拒绝原因（如 `overflow`、`budget_lock`）应归"业务"还是"上下文" |
+| **D40**（020） | `ledger_seq` 是否需要跨进程持久（当前进程内从 1 起；重启后旧账不可比） |
