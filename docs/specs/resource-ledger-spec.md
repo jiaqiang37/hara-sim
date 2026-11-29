@@ -1,10 +1,10 @@
 # HARA Resource Ledger 详细设计（SPEC）
 
-> 日期：2026-11-29（**017 修订**）
+> 日期：2026-11-29（**021 修订**：C14 原始顺序校验、seq 原子分配、D1/D2 状态同步）
 > 状态：**设计稿，未实施**。基线见 `HARA-BASELINE-FREEZE.md`。
 > 定位：取代现有两个互不相通的计数器（`agents.ResourceRegistry` 与 `risk.LeaseManager.leases`）。
 
-**017 修订摘要**：016 的三处协议矛盾——
+**017–021 修订摘要**：016 的三处协议矛盾——
 ① TRANSFER 使源预留五桶之和 < `qty`（缺"转出"桶）；
 ② `ID_CONFLICT` 的 REJECTED 记录可能与原操作共享 `operation_id`，重建时覆盖首次结果；
 ③ 指纹里混进了 Ledger 自动生成的 ID（`unknown_batch_id`/`target_reservation_id`）。
@@ -505,45 +505,70 @@ fingerprint = sha256(fp_input.encode("utf-8")).hexdigest()
 
 **校验规则（C6 附加）**：`rejection_class` 与 `reason` 必须匹配上表；不匹配 → 记 `anomalies`，且**不改变索引**。
 
-### 8.3 rebuild 伪代码（019 定稿）
+### 8.3 rebuild 伪代码（021 定稿：先校验原始顺序，不排序）
 
 ```python
-def rebuild(events):
-    state = empty_state()
-    result_index, context_log, conflict_log, anomalies = {}, [], [], []
+def rebuild(events_in_append_order):
+    # ---- 阶段一：校验原始追加序列（绝不排序）----
+    seq_broken = False
+    for i, e in enumerate(events_in_append_order):
+        if e.ledger_seq != i + 1:                    # 位序必须与序号严格对应
+            anomalies.append(("ledger_seq_not_in_append_order", i, e.ledger_seq))
+            seq_broken = True                        # 只记录，不重排、不修补
+    if seq_broken:
+        return FAIL(anomalies)                       # ← 数据已损坏，拒绝出具任何结论
 
-    for e in sorted(events, key=lambda x: x.ledger_seq):   # 020：按 ledger_seq，不按 at_us/event_id
-        if e.ledger_seq != expected_seq:                   # 020：seq 必须从 1 起连续
-            anomalies.append(("ledger_seq_gap_or_dup", e.ledger_seq, expected_seq))
-            expected_seq = e.ledger_seq + 1                # 继续处理但整体判 FAIL
-            seq_broken = True
-        else:
-            expected_seq += 1
+    # ---- 阶段二：按原始顺序派生（此时 seq 已证明连续且有序）----
+    state = empty_state()
+    result_index, context_log, conflict_log = {}, [], []
+    for e in events_in_append_order:                 # 不排序，直接按物理顺序
         if e.kind == "REJECTED":
             cls = e.rejection_class
             if cls == "ID_CONFLICT":
-                conflict_log.append(e)                 # 不碰索引
+                conflict_log.append(e)
             elif cls == "CONTEXT":
-                context_log.append(e)                  # 不碰索引 → 后续 APPLIED 不受阻
+                context_log.append(e)
             elif cls == "BUSINESS":
                 result_index.setdefault(e.operation_id,
                                         (e.fingerprint, "BUSINESS_REJECTED:" + e.reason))
             else:
                 anomalies.append(("bad_rejection_class", e.event_id))
-            continue                                   # 任何 REJECTED 都不改数量
+            continue                                 # 任何 REJECTED 都不改数量
 
         prev = result_index.get(e.operation_id)
         if prev is None:
-            apply(e, state)                            # ← 唯一改数量的地方
+            apply(e, state)                          # ← 唯一改数量的地方
             result_index[e.operation_id] = (e.fingerprint, "APPLIED:" + e.event_id)
         else:
             fp0, _ = prev
             anomalies.append(("duplicate_replay" if fp0 == e.fingerprint else "replay_conflict",
                               e.event_id))
-    return state, result_index, context_log, conflict_log, anomalies
+    return PASS(state, result_index, context_log, conflict_log, anomalies)
 ```
 
-### 8.4 事件顺序：`ledger_seq` 是唯一权威（020）
+**021 的关键修正**：020 先 `sorted(...)` 再查连续性——**排序会把乱序洗掉**，于是"输入被篡改"这个事实永远发现不了。021 改为：
+
+1. **不排序**，直接按传入的物理追加顺序遍历；
+2. 逐位校验 `e.ledger_seq == i + 1`；任何不匹配 → **阶段一就 FAIL**，不再进入派生；
+3. 阶段二才做业务派生，此时顺序已证明正确。
+
+**为什么不能"排序后再校验"**：`[seq2, seq1]` 排序后变成 `[seq1, seq2]`，看起来完全合法，但它的**追加历史是坏的**（可能是丢了一条、或有人重写了顺序）。账本的价值在于"能证明过去发生了什么"，排序会摧毁这个证明。
+
+### 8.3.1 `ledger_seq` 分配与追加必须是原子操作
+
+| 规则 | 内容 |
+|---|---|
+| ① 分配 | `seq = next_seq`（只读，不预占） |
+| ② 追加 | 成功后**才** `next_seq += 1` |
+| ③ 失败 | 追加抛异常 → `next_seq` **不变**，不留下"号被吃掉但没有事件"的空洞 |
+| ④ 被拒也占号 | `REJECTED` 事件同样追加，同样占用一个 `ledger_seq` |
+| ⑤ 单临界区 | ①②必须在同一段不可中断的代码里（单线程仿真即"无 yield 的一段"） |
+
+**禁止**：先 `next_seq += 1` 再追加——一旦追加失败就产生永久空洞，后续重建必然判 FAIL。
+
+
+
+### 8.4 事件顺序：`ledger_seq` 是唯一权威（020 引入，021 修正校验方式）
 
 #### 8.4.1 为什么不能按 `(at_us, event_id)` 排序
 
@@ -628,12 +653,12 @@ def rebuild(events):
 
 | 项 | 结果 |
 |---|---|
-| `anomalies` | `ledger_seq_gap_or_dup(40, 41)` |
+| `anomalies` | `ledger_seq_not_in_append_order(i=1, seq=40)`，**阶段一即 FAIL** |
 | `result_index` | 只保留首个；第二条按 `anomalies` 处理 |
 | 数量 | `consumed = 1`（不重复） |
 | 判定 | **FAIL**（序号完整性破） |
 
-**案例 O5：`ledger_seq` 缺口 / 乱序**
+**案例 O5：`ledger_seq` 缺口（50 → 52）**
 
 | 原始追加 | seq | 事件 |
 |---|---|---|
@@ -642,15 +667,28 @@ def rebuild(events):
 
 | 项 | 结果 |
 |---|---|
-| `anomalies` | `ledger_seq_gap_or_dup(52, 51)` |
+| `anomalies` | `ledger_seq_not_in_append_order(i=1, seq=52)`，**阶段一即 FAIL** |
 | 数量 | `consumed = 1`（不重复） |
 | 判定 | **FAIL**（缺口说明有事件丢失或被篡改，账本不再可信） |
 
 **为什么缺口必须判 FAIL 而不是"跳过继续"**：缺一条 seq 意味着重建看到的世界与真实世界不同——任何从中推出的结论（守恒、幂等）都不再有保证。
 
+**案例 O6（021 新增）：原始输入乱序 —— 排序不得掩盖**
+
+| 项 | 内容 |
+|---|---|
+| 传入顺序（物理追加） | `[seq=2, seq=1]` |
+| 位序校验 | `i=0: seq=2 ≠ 1` → 立即命中 |
+| 若"先排序再校验" | 会得到 `[seq1, seq2]`，**看起来完全合法** |
+| 正确处置 | **阶段一 FAIL**，`anomalies: ledger_seq_not_in_append_order(0, 2)`；**不进入派生** |
+| 判定 | **FAIL** |
+
+**这条就是 021 要修的核心**：排序会把"追加历史坏了"这个事实洗成"一切正常"。账本的价值是能证明过去发生了什么，排序会摧毁这个证明。
 
 
-### 8.3 四组重建测试（P0-2 要求）
+
+
+### 8.5 四组重建测试（P0-2 要求）
 
 | # | 序列 | 重建后 `result_index` | `conflict_log` | 数量效果 |
 |---|---|---|---|---|
@@ -685,7 +723,7 @@ def rebuild(events):
 | C11 | 同 op 指纹一致；异指纹 `ID_CONFLICT` | I3 | 异指纹当幂等 | PASS/FAIL |
 | C12 | RELEASE 来源合法（reserved/occupied） | 示例 A | `from=unknown` | PASS/FAIL |
 | C13 | UNKNOWN 只经 RECONCILE 退出 | 示例 C/D | 时间推进自减 | PASS/FAIL |
-| **C14** | **事件顺序完整性**：`ledger_seq` 从 1 起连续、唯一、严格递增；重建按它排序 | O1–O3 连续 | O4 重复 / O5 缺口 | PASS/FAIL |
+| **C14** | **事件顺序完整性（021）**：① **原始追加顺序**逐位校验 `seq == i+1`（**不排序**）② `ledger_seq` 连续、唯一、严格递增 ③ 阶段一失败则拒绝派生 | O1–O3 连续 | O4 重复 / O5 缺口 / **O6 原始乱序** | PASS/FAIL |
 
 **C9 与 C3c 的关系**：C9 查"转移本身守恒"，C3c 查"源预留恒等"。016 的 bug 会先撞 C3c（源侧桶和小于 qty），C9 只看到"池级没变"因此**不报警**——这正是当初漏掉的原因，017 用 C3c 兜住。
 

@@ -135,7 +135,7 @@
 | barrier 生效且不回退 | 入口升到 G 后，`gen<G` 的操作必须被拒，且 `max_accepted_gen` 不下降 |
 | Executor 重启 fail-closed | 重置后未取 gen 前，任何指令都不下发（trace 有 `no_auth_drop`） |
 | 额度不足即拒执行 | 无 reservation / remaining=0 时，指令被拒（新增场景） |
-| 账本守恒 | **C1a–C13（统一引用 Ledger SPEC §9）** 在正常/异常场景下分别 PASS/FAIL |
+| 账本守恒 | **C1a–C14（统一引用 Ledger SPEC §9）** 在正常/异常场景下分别 PASS/FAIL |
 | UNKNOWN 与对账 | MARK_UNKNOWN 后可用量不变；RECONCILE 后按确认值修正 |
 
 | **不能验证** | 原因 |
@@ -212,6 +212,7 @@
 | C11 | 指纹一致 / `ID_CONFLICT` | ✅ |
 | C12 | `RELEASE` 来源合法 | ✅ |
 | C13 | UNKNOWN 只经 RECONCILE 退出 | ✅ |
+| **C14** | 事件顺序完整性（原始追加序逐位校验、`ledger_seq` 连续唯一） | ✅ |
 
 **第一阶段资源范围（016 定稿）**：
 
