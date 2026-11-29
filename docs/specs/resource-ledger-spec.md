@@ -123,8 +123,10 @@ class Event:
     unknown_batch_id: str | None           # LEDGER_GENERATED（MARK_UNKNOWN）/ CALLER_INPUT（RECONCILE）
     unknown_qty: int | None
     confirmed_qty: int | None
-    origin_request_id: str | None          # 017 新增：溯源根
-    parent_reservation_id: str | None      # 017 新增：TRANSFER 目标的来源预留
+    origin_request_id: str | None          # 017 新增：**本事件所属预留（源侧）**的溯源根
+    target_origin_request_id: str | None   # 019 新增：TRANSFER 目标预留的溯源根（= 本 TRANSFER 的 op）
+    parent_reservation_id: str | None      # 019 明确作用域：**仅 TRANSFER**，值 = 源 reservation_id
+    rejection_class: str | None            # 019 新增：BUSINESS | CONTEXT | ID_CONFLICT（仅 kind=REJECTED）
     reason: str
     at_us: int
 ```
@@ -135,8 +137,7 @@ class Event:
 |---|---|---|
 | RESERVE | = 本事件的 `operation_id`（**自生根**） | `None` |
 | CONSUME / RELEASE / MARK_UNKNOWN / RECONCILE | 继承其 `reservation_id` 的 `origin_request_id` | 继承 |
-| TRANSFER（源侧记录） | 源的 `origin_request_id` | `None` |
-| TRANSFER（目标预留创建） | = 本 TRANSFER 的 `operation_id`（**新根**） | **= 源 `reservation_id`** |
+| TRANSFER（同一条事件，**双来源字段**） | `origin_request_id` = **源预留**的 origin（继承）<br>`target_origin_request_id` = **本 TRANSFER 的 `operation_id`**（目标的新根） | = 源 `reservation_id`（作用域仅目标侧） |
 
 **018 关键补充：预留有两种合法创建来源**
 
@@ -168,7 +169,7 @@ creation_record(res) :=
 
 **为什么目标要开新根而不是继承**：目标预留在业务上是"另一份额度"，它的持有者、用途、到期都可能不同。用 `parent_reservation_id` 保留来源链，比强行继承更可审计。
 
-### 4.2 C4 的检查规则（018 重写）
+### 4.2 C4 的检查规则（019 改：字段读取改用双来源字段）
 
 **旧错误（017）**：C4 第一步要求"每个预留必须存在一条 RESERVE，且 `origin_request_id == 该 RESERVE 的 operation_id`"。这与 TRANSFER 直接创建目标预留冲突——目标预留根本没有 RESERVE 事件。
 
@@ -184,8 +185,8 @@ C4(state) 对每个存在的预留 res：
          res.origin_request_id == record.operation_id
      if record.kind == TRANSFER:
          record.target_reservation_id == res
-         res.origin_request_id == record.operation_id
-         res.parent_reservation_id == record.reservation_id   # 必须指回源
+         res.origin_request_id == record.target_origin_request_id   # ← 019：读目标侧字段
+         res.parent_reservation_id == record.reservation_id
   ③ 后续事件继承 origin
      对该 res 的每条 CONSUME / RELEASE / MARK_UNKNOWN / RECONCILE：
          e.origin_request_id == res.origin_request_id
@@ -453,6 +454,20 @@ fingerprint = sha256(fp_input.encode("utf-8")).hexdigest()
 | I8 | **跨 kind**：`RESERVE(O9,5)`→`CONSUME(O9,5)` | `ID_CONFLICT`（指纹含 kind，必不同） |
 | I9 | `MARK_UNKNOWN(M1,3)` ×2 | 返回同 `unknown_batch_id`，`unknown` 不翻倍 |
 
+### 7.7 拒绝分类 × 重建测试（019 新增，R5–R10）
+
+| # | 序列 | 重建后 `result_index` | 其他日志 | 数量效果 |
+|---|---|---|---|---|
+| **R5** | `CONSUME(O1,2)`@gen4 → `CONTEXT(stale_gen)` → @gen5 同 op APPLIED → rebuild | `O1 = APPLIED` | `context_log` 1 条 | 只算一次（APPLIED） |
+| **R6** | `CONSUME(O2,2)`@gen3 → `CONTEXT(gen_expired)` → @gen5 APPLIED → rebuild | `O2 = APPLIED` | `context_log` 1 条 | 只算一次 |
+| **R7** | `CONSUME(O3,2)`@gen5 → `BUSINESS(insufficient)` → @gen6 重试 → rebuild | `O3 = BUSINESS_REJECTED:insufficient` | — | 无（被拒） |
+| **R8** | `CONSUME(O4,2)`@gen5 APPLIED → @gen6 同 op 重试 → rebuild | `O4 = APPLIED`（首次） | `anomalies`: duplicate_replay | 只算一次 |
+| **R9** | `CONSUME(O5,2)` APPLIED → `CONSUME(O5,3)` → `ID_CONFLICT` → rebuild | `O5 = APPLIED`（**未被覆盖**） | `conflict_log` 1 条 | 只算一次 |
+| **R10** | APPLIED 之后又出现同 op 的 `CONTEXT` 拒绝（人为构造） → rebuild | `O5 = APPLIED`（**不被覆盖**） | `context_log` 1 条 | 不受影响 |
+
+**R5/R6 是 018 的真 bug**：那时 rebuild 把所有 REJECTED 都塞进 `result_index`，于是"代际过期"会被固化成永久拒绝，后续 APPLIED 反而进不去。
+
+
 ---
 
 ## 8. 重建：三索引模型（P0-2）
@@ -461,44 +476,58 @@ fingerprint = sha256(fp_input.encode("utf-8")).hexdigest()
 
 | 结构 | 内容 | 谁写入 | 会被覆盖？ |
 |---|---|---|---|
-| `result_index[op_id]` | `(fingerprint, outcome)`，**首次结果** | 第一个对该 op 生效的**非冲突**记录 | **永不覆盖**（`setdefault`） |
-| `conflict_log[]` | 每次 `ID_CONFLICT` 的审计记录（含 `of_op`、冲突指纹） | ID_CONFLICT 记录 | 追加，不改索引 |
-| `anomalies[]` | 重建期发现的重复/矛盾 | rebuild 过程 | 追加 |
+| `result_index[op_id]` | `(fingerprint, outcome)`，**首次业务结果**（APPLIED 或 BUSINESS_REJECTED） | 首个产生业务结果的记录 | **永不覆盖**（`setdefault`） |
+| `context_log[]` | 上下文拒绝审计（`stale_gen` / `gen_expired` / `rate_limited` / `coordinator_unavailable`） | CONTEXT_REJECTED | 追加；**不进索引** |
+| `conflict_log[]` | `operation_id` 冲突审计 | ID_CONFLICT | 追加；**不进索引** |
+| `anomalies[]` | 重建期发现的重复/矛盾 | rebuild | 追加 |
 
-**关键**：`ID_CONFLICT` 的 REJECTED 记录**不进 `result_index`**，因此不可能覆盖原 APPLIED。
+**019 新增 `context_log`**：018 只分了"进索引 / 冲突日志"，把上下文拒绝挤在索引里，与 §7.5 矛盾。现在四类记录各有归处。
 
-### 8.2 rebuild 伪代码（017 定稿）
+### 8.2 拒绝分类在 Event 上的表示
+
+`kind=REJECTED` 的事件**必须**带 `rejection_class`，且与 `reason` 一致（由账本填写，重建时校验）：
+
+| `rejection_class` | `reason` 取值 | 进 `result_index` | 归入 |
+|---|---|---|---|
+| `BUSINESS` | `insufficient` / `invalid_qty` / `pool_denied` / `over_consume` / `over_release` / `illegal_source` / `no_unknown_to_reconcile` | ✅（作为首次业务结果） | `result_index` |
+| `CONTEXT` | `stale_gen` / `gen_expired` / `rate_limited` / `coordinator_unavailable` | ❌ | `context_log` |
+| `ID_CONFLICT` | `id_conflict` | ❌ | `conflict_log` |
+
+**校验规则（C6 附加）**：`rejection_class` 与 `reason` 必须匹配上表；不匹配 → 记 `anomalies`，且**不改变索引**。
+
+### 8.3 rebuild 伪代码（019 定稿）
 
 ```python
 def rebuild(events):
     state = empty_state()
-    result_index = {}        # op_id -> (fp, outcome)
-    conflict_log, anomalies = [], []
+    result_index, context_log, conflict_log, anomalies = {}, [], [], []
 
     for e in sorted(events, key=(at_us, event_id)):
         if e.kind == "REJECTED":
-            if e.reason == "id_conflict":
-                conflict_log.append(e)                    # 不改索引、不改状态
-            else:
+            cls = e.rejection_class
+            if cls == "ID_CONFLICT":
+                conflict_log.append(e)                 # 不碰索引
+            elif cls == "CONTEXT":
+                context_log.append(e)                  # 不碰索引 → 后续 APPLIED 不受阻
+            elif cls == "BUSINESS":
                 result_index.setdefault(e.operation_id,
-                                        (e.fingerprint, "REJECTED:" + e.reason))
-            continue                                      # 不产生数量效果
+                                        (e.fingerprint, "BUSINESS_REJECTED:" + e.reason))
+            else:
+                anomalies.append(("bad_rejection_class", e.event_id))
+            continue                                   # 任何 REJECTED 都不改数量
 
         prev = result_index.get(e.operation_id)
         if prev is None:
-            apply(e, state)                               # ← 唯一改数量的地方
+            apply(e, state)                            # ← 唯一改数量的地方
             result_index[e.operation_id] = (e.fingerprint, "APPLIED:" + e.event_id)
         else:
             fp0, _ = prev
-            if fp0 == e.fingerprint:
-                anomalies.append(("duplicate_replay", e.event_id))
-            else:
-                anomalies.append(("replay_conflict", e.event_id))
-            # 两种情况都不 apply
-
-    check_C1_to_C13(state, result_index, anomalies)
-    return state, result_index, conflict_log, anomalies
+            anomalies.append(("duplicate_replay" if fp0 == e.fingerprint else "replay_conflict",
+                              e.event_id))
+    return state, result_index, context_log, conflict_log, anomalies
 ```
+
+**顺序保证**：事件按 `(at_us, event_id)` 排序。上下文拒绝发生在前、APPLIED 在后 → 索引此时为空 → APPLIED 正常生效；若人为构造出"APPLIED 后又出现上下文拒绝"，该拒绝只进 `context_log`，**不覆盖** `result_index`（`setdefault` 不适用，因为根本没走到那一步）。
 
 ### 8.3 四组重建测试（P0-2 要求）
 
@@ -524,7 +553,9 @@ def rebuild(events):
 | C3b | 占用型 `avail+r+o+u == capacity` | `77+2+0+1+0=80` | 只减 occupied | PASS/FAIL |
 | **C3c** | **`qty == r+o+c+u+rel+tout`** | 示例 G 源 `5=2+0+0+0+0+3` | 016 的旧式（无 tout）→ `5≠2` | PASS/FAIL |
 | **C4** | held 可溯源（018：**两种创建来源**）：① 创建记录唯一（RESERVE 或 TRANSFER 目标侧，不得重复）② 类型与 origin/parent 匹配 ③ 后续事件继承 origin ④ 转移需父预留存在且转出量充足 ⑤ 父可已终结 | 示例 G 目标由 TRANSFER 创建、parent 指回源 | 目标无 `parent_reservation_id`；或同一预留被 RESERVE 与 TRANSFER 同时声明创建 | PASS/FAIL |
-| C5 | `CONSUME.gen ≥ RESERVE.gen` | 同代际 | 旧 gen 消费 | PASS/FAIL |
+| **C5a** | `CONSUME.gen ≥ res.created_gen`，且 `res.created_gen` = 创建记录的 gen（RESERVE.gen 或 TRANSFER.gen） | 同代际消费 | 旧 gen 消费新 gen 目标预留 | PASS/FAIL |
+| **C5b** | `TRANSFER.gen ≥ source.created_gen` | 同代际转移 | 旧 gen 转移新 gen 预留 | PASS/FAIL |
+| **C5c** | 目标预留的 `created_gen = TRANSFER.gen`；其后 `CONSUME.gen ≥ TRANSFER.gen` | 同代际 | 用 TRANSFER 之前的 gen 消费目标 | PASS/FAIL |
 | C6 | 同 op 不重复生效、不跨 kind | I1 | 同 op 先 RESERVE 后 CONSUME | PASS/FAIL |
 | C7 | `event_id` 唯一 | 正常 | 复制事件 | PASS/FAIL |
 | C8 | 状态派生合法（§3.5） | 示例 E `IN_USE` | occupied>0 标 RELEASED | PASS/FAIL |
