@@ -135,7 +135,7 @@
 | barrier 生效且不回退 | 入口升到 G 后，`gen<G` 的操作必须被拒，且 `max_accepted_gen` 不下降 |
 | Executor 重启 fail-closed | 重置后未取 gen 前，任何指令都不下发（trace 有 `no_auth_drop`） |
 | 额度不足即拒执行 | 无 reservation / remaining=0 时，指令被拒（新增场景） |
-| 账本守恒 | C1–C6 检查器在正常/异常场景下分别 PASS/FAIL |
+| 账本守恒 | **C1a–C13（统一引用 Ledger SPEC §9）** 在正常/异常场景下分别 PASS/FAIL |
 | UNKNOWN 与对账 | MARK_UNKNOWN 后可用量不变；RECONCILE 后按确认值修正 |
 
 | **不能验证** | 原因 |
@@ -201,7 +201,7 @@
 | C1a / C1b | 分类型池级守恒 | ✅（只验 C1a，因只实现消耗型） |
 | C2 | `available ≥ 0` | ✅ |
 | C3a / C3b | 分类型全局等式 | ✅（只验 C3a） |
-| **C3c** | 逐预留五桶恒等 `qty = r+o+c+u+rel` | ✅ |
+| **C3c** | 逐预留**六桶**恒等 `qty = r+o+c+u+rel+tout` | ✅ |
 | C4 | 持有可溯源（需 `origin_request_id`） | ✅ |
 | C5 | 代际不倒退 | ✅ |
 | C6 | `operation_id` 不重复生效、不跨 kind | ✅ |
