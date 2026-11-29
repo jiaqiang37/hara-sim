@@ -1,0 +1,55 @@
+# HARA 文档索引（对外发布位置）
+
+本目录是**唯一对外发布位置**。本地工作副本在 `01-文档/AI与技术/`，但**以本目录为准**（避免两份漂移）。
+
+## 固定路径（给外部审阅者直接引用）
+
+```
+docs/
+├── README.md                                   ← 本文件：索引
+├── packages/                                   ← 每轮交付总包（一份即完整）
+│   └── <轮次>-<日期>.md                         例：011-013-20261129.md
+└── specs/                                      ← 单份规格与审计
+    ├── engineering-audit.md
+    ├── simulation-readiness.md
+    ├── open-issues.md
+    ├── baseline-freeze.md
+    ├── resource-ledger-spec.md
+    ├── fencing-spec.md
+    ├── minimum-simulation-model.md
+    ├── design-conflicts.md
+    ├── git-baseline-init.md
+    └── resource-management-design-v1.8.md
+```
+
+**规则**：每轮交付后新增一个 `packages/<轮次>-<YYYYMMDD>.md`。审阅者只需看最新的 package，不必逐份翻。
+
+## 交付包
+
+| 轮次 | 文件 | 内容 |
+|---|---|---|
+| 011–013 | [`packages/011-013-20261129.md`](packages/011-013-20261129.md) | 工程审计 · 就绪度 · 未解决问题 · 基线冻结 · Ledger 规格 · Fencing 规格 · 最小仿真模型 · 冲突清单 · Git 初始化（9 份合一，2150 行） |
+
+## 规格与审计（单份）
+
+| 文件 | 内容 |
+|---|---|
+| [engineering-audit.md](specs/engineering-audit.md) | 现有工程只读审计：结构、三个自治核心、Guard 约束、测试与故障能力 |
+| [simulation-readiness.md](specs/simulation-readiness.md) | 就绪度：可复用资产、须补能力、推荐最小范围 |
+| [open-issues.md](specs/open-issues.md) | 未解决问题 P0/P1/P2（带依据与处理时机） |
+| [baseline-freeze.md](specs/baseline-freeze.md) | 基线冻结：哈希清单 + 50 测试 + 32 场景 trace_hash |
+| [resource-ledger-spec.md](specs/resource-ledger-spec.md) | Resource Ledger 详细设计（五量守恒、六类事件、幂等、检查器、数值例） |
+| [fencing-spec.md](specs/fencing-spec.md) | Fencing 详细设计（三权威、两阶段安装、barrier、分区边界） |
+| [minimum-simulation-model.md](specs/minimum-simulation-model.md) | 最小仿真对象模型（六对象、能验/不能验） |
+| [design-conflicts.md](specs/design-conflicts.md) | 设计冲突 D1/D2/D6/D9/D17–D19 + 三条跨项硬约束 |
+| [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
+| [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
+
+## 代码基线
+
+- 分支 `master`，标签 `baseline-pre-ledger`
+- 50 条测试全过，32 场景可复现（详见 [baseline-freeze.md](specs/baseline-freeze.md)）
+
+## 未发布内容说明
+
+以下内容**不入库**（见根目录 `.gitignore`）：`runs/`（运行产物）、`dist/`（部署副本）、`viz/.deploy_token`（密钥）。
