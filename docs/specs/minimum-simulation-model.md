@@ -192,6 +192,38 @@
 > 第一阶段验证的是**有限运行周期内的代际隔离**与**重启 fail-closed 行为**；
 > 不是完整的跨重启 Fencing 保证。
 
+### 6.7 账本检查器统一引用（016）
+
+本模型不再自带一套账本判据，**统一引用** `HARA-RESOURCE-LEDGER-SPEC.md` §9：
+
+| 编号 | 一句话 | 第一阶段是否可验 |
+|---|---|---|
+| C1a / C1b | 分类型池级守恒 | ✅（只验 C1a，因只实现消耗型） |
+| C2 | `available ≥ 0` | ✅ |
+| C3a / C3b | 分类型全局等式 | ✅（只验 C3a） |
+| **C3c** | 逐预留五桶恒等 `qty = r+o+c+u+rel` | ✅ |
+| C4 | 持有可溯源（需 `origin_request_id`） | ✅ |
+| C5 | 代际不倒退 | ✅ |
+| C6 | `operation_id` 不重复生效、不跨 kind | ✅ |
+| C7 | `event_id` 唯一 | ✅ |
+| C8 | 状态由桶派生且转换合法 | ✅ |
+| C9 | TRANSFER 原子守恒（仅 reserved→reserved） | ✅（占用型转移 `NOT_IMPLEMENTED_PHASE1`） |
+| C10 | `unknown_batch_id` 只对账一次 | ✅ |
+| C11 | 指纹一致 / `ID_CONFLICT` | ✅ |
+| C12 | `RELEASE` 来源合法 | ✅ |
+| C13 | UNKNOWN 只经 RECONCILE 退出 | ✅ |
+
+**第一阶段资源范围（016 定稿）**：
+
+| 资源 | 类别 | 第一阶段 |
+|---|---|---|
+| `cpu` | 消耗型 | **实现** |
+| `bus` | 消耗型 | **实现** |
+| `ram` | 占用型 | 仅设计，`NOT_IMPLEMENTED_PHASE1` |
+| `slot` | 占用型 | 仅设计，`NOT_IMPLEMENTED_PHASE1` |
+
+**占用型相关检查器（C1b / C3b / C8 的 occupied 分支 / C9 的占用转移）在第二阶段实现前，只做设计验证，不得声称已通过代码测试。**
+
 ---
 
 ## 7. 第一阶段场景清单（建议，不实施）

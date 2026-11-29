@@ -31,6 +31,7 @@ docs/
 | 011–013 | [`packages/011-013-20261129.md`](packages/011-013-20261129.md) | 工程审计 · 就绪度 · 未解决问题 · 基线冻结 · Ledger 规格 · Fencing 规格 · 最小仿真模型 · 冲突清单 · Git 初始化（9 份合一，2150 行） |
 | **014** | [`packages/014-20261129.md`](packages/014-20261129.md) | **Ledger 幂等协议 + Fencing 重启语义**（5 份合一，1661 行）—— 修订前一份包里的这两份规格，历史版本见 011–013 包 |
 | **015** | [`packages/015-20261129.md`](packages/015-20261129.md) | **资源生命周期二分 + 幂等收口 + Fencing 重放边界**（5 份合一，1750 行）—— 修订 014 的语义错误 |
+| **016** | [`packages/016-20261129.md`](packages/016-20261129.md) | **Ledger 协议闭合**（4 份合一，1442 行）—— 五桶恒等式、RECONCILE/指纹/UNKNOWN/TRANSFER/REJECTED 全闭合。**这是 Ledger 协议的最终版本** |
 
 ## 规格与审计（单份）
 
@@ -46,6 +47,7 @@ docs/
 | [design-conflicts.md](specs/design-conflicts.md) | 设计冲突 **（014 修订：D1–D19 未解决，新增 D30–D33）** |
 | [protocol-revision-014.md](specs/protocol-revision-014.md) | **014 协议修订记录**：原始表现 / 前后差异 / 理由 / 未解决边界 / 未实施 |
 | [protocol-revision-015.md](specs/protocol-revision-015.md) | **015 协议修订记录**：014 的语义矛盾原文 / 消耗型与占用型 / 案例推演 / C1–C10 映射 / F6b 重放结果 |
+| [protocol-revision-016.md](specs/protocol-revision-016.md) | **016 协议修订记录**：015 错公式原文 / 五桶恒等式 / 四组 RECONCILE 案例 / 指纹长度前缀 / REJECTED 重建 / C1–C13 复核 |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
 

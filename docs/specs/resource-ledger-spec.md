@@ -1,437 +1,464 @@
 # HARA Resource Ledger 详细设计（SPEC）
 
-> 日期：2026-11-29（**015 修订**）
+> 日期：2026-11-29（**016 修订**）
 > 状态：**设计稿，未实施**。基线见 `HARA-BASELINE-FREEZE.md`。
 > 定位：取代现有两个互不相通的计数器（`agents.ResourceRegistry` 与 `risk.LeaseManager.leases`）。
 
-**015 修订摘要**：014 的"held = 活跃预留 + 已消费未释放"是错的——它让"消费不减少 held"，而案例 A 又声称 held 归零，自相矛盾。015 引入**资源类型二分**（消耗型 / 占用型），重新推导九个量、事件状态转换表、案例与 C1–C13 检查器。
+**016 修订摘要**：015 的 `reservation_remaining = qty − consumed_from_it − released_from_it` 对占用型算错（示例 B 得 0，实际剩 2）。根因是**用一个半成品公式代替分桶**。016 改为**五桶派生 + 逐预留守恒等式**，并闭合 RECONCILE、fingerprint、UNKNOWN 出口、TRANSFER 范围、REJECTED 重建。
 
 ---
 
-## 1. 014 的错误（保留记录，不删）
+## 1. 历史错误（保留，不删）
 
-### 1.1 原定义
-
-> `held_p = Σ(active reservation.qty) + Σ(consumed 且未释放的 qty)`
-
-### 1.2 原案例 A
-
-```text
-RESERVE 5 → CONSUME 2 → CONSUME 1 → RELEASE 2
-声称：消费 3、释放 2、held 归零
-```
-
-### 1.3 为什么不成立
-
-按原定义，消费的 3 一直算在 held 里，释放 2 只减 2 → `held = 3 ≠ 0`。
-
-**案例与定义互相矛盾**，不是笔误：根子在于**用一个 held 同时表达"还没用完的预留"和"已经花掉的额度"**，而这两者在语义上根本不是同一类东西。
-
-**015 的处理**：不修改案例数字，重定义模型。
-
----
-
-## 2. 资源类型二分（015 核心）
-
-### 2.1 两类语义
-
-| | **消耗型 Consumable** | **占用型 Occupancy** |
+| 版本 | 错误 | 表现 |
 |---|---|---|
-| 典型资源 | 一次性执行预算、通信额度、每窗口 CPU 时间 | 并发槽位、RAM 分配、持续占用的通道 |
-| CONSUME 的含义 | **花掉**：额度永久离开系统 | **激活占用**：额度仍被占着，可归还 |
-| 花掉后能否回来 | ❌ 永不回到 available | ✅ RELEASE 时回到 available |
-| held 的构成 | 只有 `reserved` | `reserved + occupied` |
+| 014 | `held = 活跃预留 + 已消费未释放` | 消费不减 held，与案例 A"held 归零"矛盾 |
+| 015 | `reservation_remaining = qty − consumed_from_it − released_from_it` | 示例 B（占用型）算得 0，实际 `reserved_remaining = 2` |
 
-### 2.2 HARA 第一阶段的实际资源归类
+**015 错的机理**：占用型的 `CONSUME` 转成的是 `occupied`（不是 `consumed`），而 `RELEASE(from=occupied)` 减的是 `occupied`。把这两笔都当成"从 qty 里扣掉"，就把**仍在占用的 3**和**从未属于 reserved 的释放 2**混进同一个减法，结果必然对不上。
 
-| 资源 | 归类 | 理由 |
-|---|---|---|
-| `cpu`（每窗口算力配额） | **消耗型** | 本窗口用掉的算力不会回来，下窗口重置 |
-| `bus`（每窗口字节配额） | **消耗型** | 字节发出去就没了，窗口结束重置 |
-| `ram` | **占用型** | 分配期间一直占着，释放才回来 |
-| `slot`（并发执行槽） | **占用型** | 典型占位语义 |
-
-**第一阶段只实现 cpu / bus（消耗型）**；`ram`/`slot` 的字段与公式先定义，标记 `NOT_IMPLEMENTED_PHASE1`。
-
-### 2.3 为什么不做成两本账
-
-两类资源共用**同一套事件与同一本账**，只在**派生公式**上按 `class` 分支。理由：
-
-- 两本账会重演"启动/运行期两本账"的老问题（可加总超容量）；
-- 事件的**意图**（预留、用掉、释放、转移）是同一套，差异只在"用掉之后还算不算持有"。
-
-**但不得为了统一 API 强行统一语义**：`RELEASE` 必须显式声明释放的是哪一段（§4.3），`CONSUME` 在两类下的效果**不同且必须写明**。
+**修法不是改数字**，是让**每个桶各自记账**，并用一条恒等式把它们锁在一起（§3.3）。
 
 ---
 
-## 3. 九个量（重新定义）
+## 2. 资源类型（015 定，016 不改）
 
-设资源 `r`，其所属池为 `p`（safety / normal），池容量 `capacity_p`。
+| | 消耗型 Consumable | 占用型 Occupancy |
+|---|---|---|
+| 第一阶段实现 | **cpu、bus** | **不实现**（仅定义：ram、slot） |
+| CONSUME 效果 | `reserved → consumed`（永久离开） | `reserved → occupied`（仍占用，可归还） |
+| RELEASE 合法来源 | 仅 `reserved` | `reserved` 或 `occupied` |
+| 守恒式 | `available + reserved + consumed + unknown = capacity` | `available + reserved + occupied + unknown = capacity` |
 
-| 量 | 类型 | 定义 | 说明 |
+---
+
+## 3. 数量模型（016 核心）
+
+### 3.1 全局池级量（每 `(resource, pool)`）
+
+| 量 | 性质 | 定义 |
+|---|---|---|
+| `capacity` | 配置 | 池容量 |
+| `available` | 派生 | 见 §3.4 |
+| `reserved` | 派生 | Σ 各预留的 `reserved_remaining` |
+| `consumed` | 派生 | Σ 各预留的 `consumed_total`（仅消耗型） |
+| `occupied` | 派生 | Σ 各预留的 `occupied_remaining`（仅占用型） |
+| `unknown` | 派生 | Σ 各预留的 `unknown_remaining` |
+| `held` | 派生 | 消耗型 `= reserved`；占用型 `= reserved + occupied`。**不是守恒项** |
+
+### 3.2 逐预留五桶（016 新增）
+
+每条 reservation 维护五个派生量：
+
+| 桶 | 含义 | 谁增加 | 谁减少 |
 |---|---|---|---|
-| `total` | 配置 | `T` | 总量，不可变 |
-| `reserved` | 派生 | Σ 活跃预留的 `remaining` | 已批但未用/未激活 |
-| `consumed` | 派生 | Σ 已花掉的量（**仅消耗型**） | 永久离开，永不回流 |
-| `occupied` | 派生 | Σ 已激活占用的量（**仅占用型**） | 仍在占用，可归还 |
-| `unknown` | 派生 | Σ 被标记不确定的量 | **仍占容量**，不可分配 |
-| `available` | 派生 | `capacity_p − reserved − consumed − occupied − unknown` | 可分配 |
-| `held` | 派生 | 消耗型：`reserved`；占用型：`reserved + occupied` | **不包含 consumed** |
-| `reservation_remaining` | 派生 | 单条预留的 `qty − consumed_from_it − released_from_it` | 逐条 |
-| `reservation_status` | 派生 | `ACTIVE / PARTIALLY_USED / EXHAUSTED / RELEASED / UNKNOWN` | 逐条 |
+| `reserved_remaining` | 已批、未用/未激活 | RESERVE | CONSUME、RELEASE(from=reserved)、MARK_UNKNOWN |
+| `occupied_remaining` | 已激活、仍在占用（仅占用型） | CONSUME(占用型)、RECONCILE 确认 | RELEASE(from=occupied)、MARK_UNKNOWN |
+| `consumed_total` | 已永久消耗（仅消耗型） | CONSUME(消耗型)、RECONCILE 确认 | **永不减少** |
+| `unknown_remaining` | 不确定 | MARK_UNKNOWN | RECONCILE |
+| `released_total` | 已归还池的累计（审计统计） | RELEASE、RECONCILE 退回部分 | **永不减少**；**不计入容量** |
 
-### 3.1 三条互斥规则
-
-1. **同一份额度不得同时计入两个状态**：`reserved / consumed / occupied / unknown` 互斥（事件把它们在四者之间搬运）。
-2. **`consumed` 永不回到 `available`**（消耗型的核心约束）。
-3. **仍在占用的资源不得提前 `RELEASE`**：占用型的 `occupied` 必须先 `DEACTIVATE`（或 `RELEASE(from=occupied)` 且声明终止占用）才回 available。
-
-### 3.2 守恒等式（分类型）
-
-**消耗型**：
+### 3.3 逐预留恒等式（替代 015 的错公式）
 
 ```
-capacity = available + reserved + consumed + unknown
+qty == reserved_remaining + occupied_remaining + consumed_total
+       + unknown_remaining + released_total
 ```
 
-**占用型**：
+**这条是 016 的地基**：五桶之和恒等于 `qty`，任何事件都只是在桶之间搬运（或搬到 `released_total`），**没有桶可以凭空增减**。
+
+### 3.4 全局守恒（由逐预留恒等式推导）
 
 ```
-capacity = available + reserved + occupied + unknown
+available = capacity − reserved − consumed − occupied − unknown
 ```
 
-**两者都不含"held"**——`held` 是给人看的派生量，不是守恒项。
+分类型等式：
+
+```
+消耗型：available + reserved + consumed + unknown == capacity
+占用型：available + reserved + occupied + unknown == capacity
+```
+
+**`released_total` 不出现在任何守恒式里**——它是审计量，已经回到 `available` 了，再算一次就是重复计入。
+
+### 3.5 reservation 状态：由桶派生，不另存字段
+
+**关键决定**：`reservation_status` **不是独立字段**，而是桶的函数。这样"状态与数量矛盾"在结构上不可能出现。
+
+派生优先级（自上而下，先命中先返回）：
+
+| 序 | 状态 | 条件 |
+|---|---|---|
+| 1 | `UNKNOWN` | `unknown_remaining > 0` |
+| 2 | `IN_USE` | `occupied_remaining > 0` |
+| 3 | `PARTIALLY_USED` | `reserved_remaining > 0 ∧ (consumed_total > 0 ∨ occupied_remaining > 0 ∨ released_total > 0)` |
+| 4 | `ACTIVE` | `reserved_remaining == qty`（未动过） |
+| 5 | `EXHAUSTED` | `reserved_remaining == 0 ∧ occupied_remaining == 0 ∧ unknown_remaining == 0 ∧ consumed_total > 0` |
+| 6 | `RELEASED` | `reserved_remaining == 0 ∧ occupied_remaining == 0 ∧ unknown_remaining == 0 ∧ consumed_total == 0 ∧ released_total > 0` |
+
+**三条约束**：
+
+1. 占用型 `occupied_remaining > 0` 时**不可能**是 `RELEASED`（优先级 2 先命中）；
+2. 有 `unknown_remaining` 时**不可能**是终态（优先级 1 先命中）；
+3. 五桶全 0 是不可能的（§3.3 恒等式保证至少一个桶 > 0，除非 `qty=0`，而 `qty>0` 是硬前置）。
 
 ---
 
-## 4. 事件状态转换（逐项）
+## 4. 事件与转换（016 定稿）
 
-通用字段：
+### 4.1 事件字段
 
 ```python
 @dataclass(frozen=True)
 class Event:
-    event_id: str          # 账本生成
-    operation_id: str      # 调用方生成（§7）
-    fingerprint: str       # 请求指纹（§7.3）
-    kind: str              # RESERVE|CONSUME|RELEASE|TRANSFER|MARK_UNKNOWN|RECONCILE|REJECTED
+    event_id: str
+    operation_id: str
+    fingerprint: str
+    kind: str            # RESERVE|CONSUME|RELEASE|TRANSFER|MARK_UNKNOWN|RECONCILE|REJECTED
     gen: int
     aid: str
     resource: str
     pool: str
-    qty: int               # > 0
+    qty: int | None            # RESERVE/CONSUME/RELEASE/TRANSFER 用
     reservation_id: str | None
-    from_bucket: str | None   # RELEASE 用："reserved" | "occupied"
+    from_bucket: str | None    # RELEASE: "reserved" | "occupied"
+    source_bucket: str | None  # MARK_UNKNOWN: 从哪个桶移出
     target: str | None
     target_reservation_id: str | None
+    unknown_batch_id: str | None    # MARK_UNKNOWN 生成；RECONCILE 引用
+    unknown_qty: int | None         # RECONCILE
+    confirmed_qty: int | None       # RECONCILE
     reason: str
     at_us: int
 ```
 
-### 4.1 RESERVE
+### 4.2 RESERVE
 
 | 项 | 内容 |
 |---|---|
-| 前置状态 | `aid` 已注册；`qty > 0`；`available_p ≥ qty`；池资格匹配；`gen` 未过期 |
-| 数量变化 | `available -= qty`；`reserved += qty` |
-| reservation | 新建，`status=ACTIVE`，`remaining=qty` |
-| 幂等 | 同 `operation_id` + 同指纹 → 返回首次结果与原 `reservation_id`，不新建 |
-| 拒绝条件 | 超额 / 负数 / 池不符 / gen 过期 / 指纹冲突 |
-| 失败结果 | 追加 `REJECTED`，账本无业务效果 |
-| trace | `ledger.reserve.reject/accept`, reservation_id, qty, available_before/after |
+| 前置 | 已注册、`qty>0`、`available_pool ≥ qty`、池资格、`gen` 有效 |
+| 变化 | `available −= qty`；`reserved += qty`；新预留 `reserved_remaining = qty` |
+| 幂等 | 同 op + 同指纹 → 返回首次 `reservation_id` |
+| 拒绝 | 超额/负数/池不符/gen 过期/指纹冲突 |
+| 失败 | 只追加 `REJECTED`；无业务效果 |
 
-### 4.2 CONSUME
+### 4.3 CONSUME（只能用 `reserved_remaining`）
 
 | 项 | 消耗型 | 占用型 |
 |---|---|---|
-| 前置 | `reservation.status ∈ {ACTIVE, PARTIALLY_USED}`；`qty ≤ remaining`；gen 有效 | 同左 |
-| 数量变化 | `reserved -= qty`；**`consumed += qty`** | `reserved -= qty`；**`occupied += qty`** |
-| reservation | `remaining -= qty`；`status → PARTIALLY_USED / EXHAUSTED` | 同左，另记 `occupied_qty` |
-| 幂等 | 同 op + 同指纹 → 不重复扣减 | 同左 |
-| 拒绝 | 超剩余 / 无预留 / gen 过期 / 指纹冲突 | 同左 |
-| 失败 | 只追加 `REJECTED` | 同左 |
-| trace | `ledger.consume`, qty, bucket_before/after | 同左，标 `activated` |
+| 前置 | `reserved_remaining ≥ qty`、gen 有效 | 同左 |
+| 变化 | `reserved_remaining −= q`；`consumed_total += q`；池 `reserved −= q, consumed += q` | `reserved_remaining −= q`；`occupied_remaining += q`；池 `reserved −= q, occupied += q` |
+| **禁止** | 从 `consumed/occupied/unknown/released_total` 扣减 | 同左 |
 
-**为什么仍用 CONSUME 而不是新增 ACTIVATE**：事件意图都是"把预留转成在用"，差异在派生；新增事件类型会让每种资源都要判两套类型。**代价**是必须在事件里带上资源类别（由 `resource → class` 配置查出），并在 trace 里写明 `consumed` 还是 `occupied`。
+### 4.4 RELEASE（来源必须显式且合法）
 
-### 4.3 RELEASE（必须显式声明来源）
+| 项 | 消耗型 | 占用型 |
+|---|---|---|
+| 合法 `from_bucket` | **仅 `reserved`** | `reserved` 或 `occupied` |
+| 变化 | 对应桶 `−= q`；`released_total += q`；池 `available += q`、源桶 `−= q` | 同左 |
+| 非法 | `from=consumed` / `from=unknown` / 缺 `from_bucket` / 超量 | 同左 |
+
+**`from=unknown` 在第一阶段一律拒绝**（§7）。
+
+### 4.5 TRANSFER（第一阶段仅一种形态）
+
+| 项 | 第一阶段 |
+|---|---|
+| 允许 | **消耗型**：`source.reserved → target.reserved` |
+| 禁止 | 占用型任何转移：`NOT_IMPLEMENTED_PHASE1`；消耗型从 `consumed` 转移：非法 |
+| 前置 | 源 `reserved_remaining ≥ qty`；目标有 maximum 余量；同 domain；同 class；gen 有效 |
+| 变化 | 一条事件双效应：源 `reserved_remaining −= q`、`released_total` 不变；目标新建预留 `reserved_remaining = q`；池级 `reserved` 不变、`available` 不变 |
+| 幂等 | 同 op + 同指纹 → 返回首次 `target_reservation_id` |
+| 失败 | 只追加 `REJECTED`，两侧不变 |
+| 不支持部分转移 | 一次事件只有一个 `qty`，不存在"转了一半" |
+
+### 4.6 MARK_UNKNOWN
 
 | 项 | 内容 |
 |---|---|
-| 前置 | `reservation` 存在；`from_bucket` 必填且合法：消耗型只能 `reserved`，占用型可 `reserved` 或 `occupied`；`qty ≤ 该桶中属于该预留的量` |
-| 数量变化 | `from_bucket` 减 `qty`；`available += qty` |
-| reservation | `remaining -= qty`（若从 reserved 释放）；若 `remaining == 0` 且无 occupied → `RELEASED` |
-| 幂等 | 同 op + 同指纹 → 不重复释放 |
-| 拒绝 | `from_bucket` 缺失/非法、超量、把 `consumed` 当来源、把仍在占用的量提前释放而没有声明终止（**对占用型，从 `occupied` 释放即视为终止占用**，需在 reason 写明） |
-| trace | `ledger.release`, from_bucket, qty, available_before/after |
+| 前置 | 有依据；`source_bucket` ∈ {`reserved`,`occupied`} 且该桶量 ≥ `qty`；生成唯一 `unknown_batch_id` |
+| 变化 | 源桶 `−= q`；`unknown_remaining += q`；池级对应桶 `−= q`、`unknown += q` |
+| 幂等 | 同 op + 同指纹 → 不重复标记（返回原 `unknown_batch_id`） |
+| 拒绝 | 无依据/超量/来源桶非法 |
 
-**禁止的模糊写法**："释放剩余资源"——必须写清 `from_bucket` 与 `qty`。
+### 4.7 RECONCILE（按类别，且必须引用批次）
 
-### 4.4 TRANSFER
+参数统一命名为 `unknown_qty` / `confirmed_qty` / `returned_qty`：
 
-| 项 | 内容 |
-|---|---|
-| 前置 | 源预留有可转移量（消耗型：`reserved`；占用型：`reserved` 或 `occupied` 需声明）；目标有 `maximum` 余量；同 domain；gen 有效 |
-| 数量变化 | 源侧减、目标侧增，**一条事件承载双效应**；`Σheld` 不变 |
-| reservation | 源 `remaining -= qty`；目标新建预留（同 class） |
-| 幂等 | 同 `operation_id` + 同指纹 → 返回首次 `target_reservation_id`，不二次转移 |
-| 拒绝 | 源不足 / 目标超 maximum / 跨 domain / 指纹冲突 |
-| 失败 | 只追加 `REJECTED`，两侧均不变 |
-| trace | `ledger.transfer`, source_res, target_res, qty |
+```
+returned_qty = unknown_qty − confirmed_qty
+前置：0 ≤ confirmed_qty ≤ unknown_qty；且必须指定 unknown_batch_id
+```
 
-### 4.5 MARK_UNKNOWN
-
-| 项 | 内容 |
-|---|---|
-| 前置 | 有依据（回执丢失 / 不可达 / 未确认）；`qty ≤ 该预留当前 bucket 量` |
-| 数量变化 | 来源桶（`reserved` 或 `occupied`）减 `qty`；**`unknown += qty`** |
-| reservation | `status = UNKNOWN`（该笔预留整体转不确定） |
-| 幂等 | 同 op + 同指纹 → 不重复增加 |
-| 拒绝 | 无依据 / 超量 |
-| 关键 | **unknown 不得自动变 available**（§6） |
-
-### 4.6 RECONCILE
-
-| 项 | 内容 |
-|---|---|
-| 前置 | 该 `(aid, resource)` 有 `unknown > 0`；`confirmed ≤ unknown` |
-| 数量变化 | `unknown -= q`；消耗型：`consumed += c`；占用型：`occupied += c`；**差额 `q − c` 回 `available`** |
-| reservation | `UNKNOWN → ACTIVE`（若 c>0）或 `RELEASED`（若 c=0） |
-| 幂等 | 同 op + 同指纹 → 不重复释放/记账 |
-| 拒绝 | `c > q` / 无 unknown 可对 |
-| trace | `ledger.reconcile`, q, confirmed, returned |
+| 项 | 消耗型 | 占用型 |
+|---|---|---|
+| 变化 | `unknown_remaining −= unknown_qty`；`consumed_total += confirmed_qty`；`released_total += returned_qty`；池：`unknown −= uq`、`consumed += cq`、`available += rq` | `unknown_remaining −= uq`；`occupied_remaining += cq`；`released_total += rq`；池：`unknown −= uq`、`occupied += cq`、`available += rq` |
+| 状态 | 派生（§3.5）：`r=0∧o=0∧u=0∧c>0` → `EXHAUSTED` | 派生：`o>0` → `IN_USE`；`r=0∧o=0∧u=0∧c=0∧rel>0` → `RELEASED` |
+| **禁止** | "confirmed>0 → ACTIVE"（015 的错） | 同左 |
+| 幂等 | 同 op + 同指纹 → 不重复；**同一 `unknown_batch_id` 只能被成功对账一次** | 同左 |
+| 拒绝 | `c>u`；无该批次；批次已对账；`u` 与批次不匹配 |
 
 ---
 
-## 5. 案例（重写）
+## 5. 五套数值推演（全部可手算）
 
-设定 `P_n = 80`（`T=100, R=20`），初始 `available=80, reserved=0, consumed=0, occupied=0, unknown=0`。
+`P_n = 80`。
 
-### 5.1 历史错误案例（保留）
+### 5.1 示例 A：消耗型
 
-```text
-RESERVE 5 / CONSUME 2 / CONSUME 1 / RELEASE 2
-014 声称 held=0
-```
+| 步 | 事件 | available | reserved | consumed | unknown | held | 逐预留桶 (r/o/c/u/rel) | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| 0 | — | 80 | 0 | 0 | 0 | 0 | — | — |
+| 1 | RESERVE 5 | 75 | 5 | 0 | 0 | 5 | 5/0/0/0/0 | ACTIVE |
+| 2 | CONSUME 2 | 75 | 3 | 2 | 0 | 3 | 3/0/2/0/0 | PARTIALLY_USED |
+| 3 | CONSUME 1 | 75 | 2 | 3 | 0 | 2 | 2/0/3/0/0 | PARTIALLY_USED |
+| 4 | RELEASE(2, from=reserved) | 77 | 0 | 3 | 0 | **0** | 0/0/3/0/**2** | EXHAUSTED |
 
-**014 的定义下 held = reserved + consumed = 0 + 3 = 3**，与声称不符。原因见 §1.3。
+终态：`consumed=3`（永不回流）、`reserved=0`、`available=77`、`held=0`。
+逐预留恒等：`5 = 0+0+3+0+2` ✓；池级：`77+0+3+0=80` ✓
 
-### 5.2 示例 A：消耗型（新，逐步推演）
+### 5.2 示例 B：占用型（015 算错的那个）
 
-| 步 | 事件 | available | reserved | consumed | unknown | held | reservation |
-|---|---|---|---|---|---|---|---|
-| 0 | — | 80 | 0 | 0 | 0 | 0 | — |
-| 1 | RESERVE 5 | 75 | 5 | 0 | 0 | 5 | ACTIVE, remaining=5 |
-| 2 | CONSUME 2 | 75 | 3 | 2 | 0 | 3 | PARTIALLY_USED, remaining=3 |
-| 3 | CONSUME 1 | 75 | 2 | 3 | 0 | 2 | PARTIALLY_USED, remaining=2 |
-| 4 | RELEASE(from=reserved) 2 | 77 | 0 | 3 | 0 | 0 | RELEASED |
+| 步 | 事件 | available | reserved | occupied | unknown | held | 逐预留 (r/o/c/u/rel) | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| 0 | — | 80 | 0 | 0 | 0 | 0 | — | — |
+| 1 | RESERVE 5 | 75 | 5 | 0 | 0 | 5 | 5/0/0/0/0 | ACTIVE |
+| 2 | CONSUME(激活) 3 | 75 | 2 | 3 | 0 | 5 | **2/3**/0/0/0 | IN_USE |
+| 3 | RELEASE(2, from=occupied) | 77 | 2 | 1 | 0 | 3 | 2/**1**/0/0/**2** | IN_USE |
 
-**最终**：实际消耗 **3**（永不回流）；剩余预留 **0**；可用恢复到 **77**；`held`（消耗型定义 = reserved）= **0** ✓；守恒：`77 + 0 + 3 + 0 = 80` ✓
+终态：`reserved=2`、`occupied=1`、`released_total=2`、`available=77`、`held=3`。
+逐预留恒等：`5 = 2+1+0+0+2` ✓；池级：`77+2+0+1+0=80` ✓
 
-**与 014 的差别**：不是改了数字，而是明确了 `consumed` 不计入 `held` 也不回到 `available`——所以"held 归零"与"消费不可逆"可以同时成立。
+**与 015 的差别**：015 用 `5−3−2=0` 得 `reserved_remaining=0`，与实际 2 矛盾；016 的分桶直接得 `reserved_remaining=2`。
 
-### 5.3 示例 B：占用型（新）
+### 5.3 示例 C：消耗型 RECONCILE 全确认
 
-```text
-RESERVE 5 / CONSUME(激活) 3 / RELEASE(from=occupied) 2
-```
-
-| 步 | 事件 | available | reserved | occupied | held | reservation |
+| 步 | 事件 | available | reserved | consumed | unknown | 状态 |
 |---|---|---|---|---|---|---|
-| 0 | — | 80 | 0 | 0 | 0 | — |
-| 1 | RESERVE 5 | 75 | 5 | 0 | 5 | ACTIVE, remaining=5 |
-| 2 | CONSUME 3 | 75 | 2 | 3 | 5 | PARTIALLY_USED, remaining=2, occupied=3 |
-| 3 | RELEASE(from=occupied) 2 | 77 | 2 | 1 | 3 | remaining=2, occupied=1 |
+| 0 | RESERVE 5 | 75 | 5 | 0 | 0 | ACTIVE |
+| 1 | CONSUME 2 | 75 | 3 | 2 | 0 | PARTIALLY_USED |
+| 2 | MARK_UNKNOWN(3, from=reserved, ubid=U1) | 75 | 0 | 2 | 3 | UNKNOWN |
+| 3 | RECONCILE(U1, uq=3, cq=3) | 75 | 0 | **5** | 0 | **EXHAUSTED** |
 
-**最终**：预留 2、占用 1、释放 2；`available=77`；`held = 2+1 = 3`；守恒：`77 + 2 + 0(consumed) + 1 + 0 = 80` ✓
+`returned_qty = 0`；池级 `75+0+5+0=80` ✓；逐预留 `5=0+0+5+0+0` ✓
 
-**对比**：同样三步，消耗型的 held 是 0，占用型是 3。**这就是为什么不能用一个 held 定义套两类资源。**
+### 5.4 示例 D：消耗型 RECONCILE 部分确认
 
-### 5.4 示例 C：UNKNOWN + RECONCILE
+| 步 | 事件 | available | reserved | consumed | unknown | 状态 |
+|---|---|---|---|---|---|---|
+| 2' | （同 C 的第 2 步） | 75 | 0 | 2 | 3 | UNKNOWN |
+| 3 | RECONCILE(U1, uq=3, cq=2) | **76** | 0 | **4** | 0 | EXHAUSTED |
 
-| 步 | 事件 | available | reserved | consumed | unknown |
-|---|---|---|---|---|---|
-| 0 | RESERVE 5 | 75 | 5 | 0 | 0 |
-| 1 | CONSUME 2 | 75 | 3 | 2 | 0 |
-| 2 | 回执丢失 → MARK_UNKNOWN 3 | 75 | 0 | 2 | 3 |
-| 3 | RECONCILE(q=3, confirmed=2) | **76** | 0 | **4** | 0 |
+`returned_qty=1` 回 available；池级 `76+0+4+0=80` ✓
 
-**第 3 步解释**：`unknown 3` 清空；确认消耗 2（`consumed 2→4`）；差额 1 回 `available (75→76)`。
-守恒：`76 + 0 + 4 + 0 = 80` ✓
+### 5.5 示例 E：占用型 RECONCILE（部分仍在占用）
+
+| 步 | 事件 | available | reserved | occupied | unknown | 状态 |
+|---|---|---|---|---|---|---|
+| 0 | RESERVE 5 | 75 | 5 | 0 | 0 | ACTIVE |
+| 1 | CONSUME(激活) 3 | 75 | 2 | 3 | 0 | IN_USE |
+| 2 | MARK_UNKNOWN(3, from=occupied, U2) | 75 | 2 | 0 | 3 | UNKNOWN |
+| 3 | RECONCILE(U2, uq=3, cq=2) | 76 | 2 | **2** | 0 | **IN_USE** |
+
+池级 `76+2+0+2+0=80` ✓；`occupied>0` ⇒ 状态必须是 IN_USE，**不是** RELEASED。
+
+### 5.6 示例 F：占用型 RECONCILE 全部结束
+
+| 步 | 事件 | available | reserved | occupied | unknown | 状态 |
+|---|---|---|---|---|---|---|
+| 2 | MARK_UNKNOWN(3, from=occupied, U2) | 75 | 2 | 0 | 3 | UNKNOWN |
+| 3 | RECONCILE(U2, uq=3, cq=0) | **78** | 2 | 0 | 0 | PARTIALLY_USED（`reserved=2>0`） |
+| 4 | RELEASE(2, from=reserved) | **80** | 0 | 0 | 0 | **RELEASED** |
+
+池级 `80+0+0+0+0=80` ✓
+
+### 5.7 示例 G：TRANSFER（第一阶段唯一形态）
+
+```
+source reserved_remaining = 5；TRANSFER 3 → target
+```
+
+| 侧 | 转移前 | 转移后 |
+|---|---|---|
+| 源 `reserved_remaining` | 5 | 2 |
+| 目标 `reserved_remaining` | 0 | 3 |
+| 池 `available` | 75 | **75（不变）** |
+| 池 `reserved` | 5 | **5（不变）** |
+| Σheld | 5 | **5（不变）** |
+
+守恒：`75+5+0+0=80` 前后一致 ✓
 
 ---
 
-## 6. UNKNOWN / RECONCILE 的六种边界（015 重点）
+## 6. 请求指纹（016 完整定义）
 
-| # | 场景 | 处理 | 关键约束 |
-|---|---|---|---|
-| 1 | Executor 已提交，回执丢失 | `MARK_UNKNOWN(qty)` 从来源桶移入 unknown | 不得直接当"已消费"或"已释放" |
-| 2 | Coordinator 不知是否消耗 | 同上 | 保持保守 |
-| 3 | 实际仍在执行，账本未确认 | unknown 保持 | **不得**自动转 available |
-| 4 | Executor 重连提供执行记录 | `RECONCILE(confirmed=c)` | `c ≤ q`；差额才回 available |
-| 5 | RECONCILE 重复提交 | 同 op + 同指纹 → 返回首次 | 不得二次释放 |
-| 6 | RECONCILE 与新 CONSUME/RELEASE 并发 | 单线程顺序化；RECONCILE **只作用于 unknown 桶** | 新 CONSUME 不能动用 unknown 覆盖的量 |
+### 6.1 按事件类型的规范化字段集（有序）
 
-**三条硬规则**：
-
-1. `unknown` 不自动变 `available`（只由 RECONCILE 或显式 RELEASE 处理）；
-2. `unknown` 不得重复计入 `consumed`（对账只认一次）；
-3. 对账前，同一份资源**不得被再次分配**（因为 unknown 仍占 capacity）。
-
----
-
-## 7. 幂等协议（裁决 D30 / D31）
-
-### 7.1 D30：谁维护序号
-
-| 结论 | 内容 |
+| 事件 | 字段（顺序固定） |
 |---|---|
-| 调用方 | 生成稳定的 `operation_id`，**包括 `<n>` 序号** |
-| 账本 | **只校验唯一性**，不替调用方生成业务意图 |
-| 重试 | 复用原 `operation_id` |
-| 新意图 | 必须新 `operation_id` |
+| RESERVE | `aid, resource, pool, qty` |
+| CONSUME | `aid, resource, pool, reservation_id, qty` |
+| RELEASE | `aid, resource, pool, reservation_id, from_bucket, qty` |
+| TRANSFER | `aid(source), target, resource, reservation_id(source), target_reservation_id, qty` |
+| MARK_UNKNOWN | `aid, resource, reservation_id, source_bucket, qty, unknown_batch_id` |
+| RECONCILE | `aid, resource, reservation_id, unknown_batch_id, unknown_qty, confirmed_qty` |
 
-**命名规范（只是约定，不是唯一性保证）**：
+**不进入指纹的字段**（账本或上下文生成，不属于调用方意图）：`event_id`、`gen`、`at_us`、`reason`、`fingerprint` 本身。
 
-```
-lease:<request_id>:reserve
-lease:<request_id>:consume:<n>
-lease:<request_id>:release:<from_bucket>:<n>
-transfer:<txid>
-unknown:<aid>:<resource>:<n>
-reconcile:<aid>:<resource>:<n>
-```
+**必须进入的字段**：任何会改变"授权对象、资源池、来源桶、数量、状态转换结果"的参数——上表已逐项覆盖 `aid`/`pool`/`from_bucket`/`source_bucket`/`target`/`target_reservation_id`/`unknown_batch_id`/`unknown_qty`/`confirmed_qty`。
 
-**唯一性的真正保证是账本侧的 `operation_id + fingerprint` 校验**，不是字符串格式。
-
-### 7.2 D31：同 ID 不同参数 → `ID_CONFLICT`
+### 6.2 规范化编码（长度前缀，杜绝拼接歧义）
 
 ```
-CONSUME(op-001, qty=2)   → 生效
-CONSUME(op-001, qty=3)   → **ID_CONFLICT**（拒绝）
+fp_input = "v1"
+for (name, value) in ordered_fields:
+    v = encode(value)
+    fp_input += f"|{name}={len(v.encode('utf-8'))}:{v}"
+fingerprint = sha256(fp_input.encode("utf-8")).hexdigest()
 ```
 
-必须：不覆盖、不改首次事件、不产生第二次业务效果、不当成普通重复。
+规则：
 
-### 7.3 请求指纹
+| 项 | 规则 |
+|---|---|
+| 字段顺序 | 按 §6.1 表，**固定**，不排序 |
+| 空值 | `None` → 长度 0 的空串（`|name=0:`），与"字段缺失"在编码上**可区分**（缺失则整段不出现） |
+| 字符串 | UTF-8 原样，不转义；含 `\|` 也不影响（因为长度前缀） |
+| 整数 | 十进制、无前导零、无正号、无千分位 |
+| 枚举 | **小写**（`reserved`/`occupied`/`consumable`/`occupancy`） |
+| 布尔 | `0`/`1` |
+| 未知字段 | **拒绝**（严格模式），不允许静默忽略 |
+| 版本变化 | `v1` 前缀；不兼容变更 → `v2`，且 v1 的 op 不得与 v2 比较（视为不同域） |
 
-```
-fingerprint = SHA256( canonical(
-    event_type, resource, reservation_id, target,
-    qty, from_bucket
-) )
-```
+**为什么用长度前缀**：`"a=1|b=23"` 与 `"a=12|b=3"` 用纯拼接会撞；长度前缀让每个值边界可判定，编码到字段的唯一解析。
 
-**不含** `gen`、`at_us`、`event_id`——它们属于上下文，不属于业务意图（否则重启换代后重试会误判冲突）。
-
-**规范化规则**：
-
-1. 字段顺序固定（如上）；
-2. 字段间分隔 `\x1f`，末尾追加 `\x1f`；
-3. 缺省字段写空串（不是 `None` 字面量）；
-4. 整数十进制、无前导零、无正号；
-5. 禁止浮点；字符串 UTF-8、原样不转义；
-6. 哈希 SHA-256，小写十六进制。
-
-**判定**：
+### 6.3 判定
 
 | 情形 | 结果 |
 |---|---|
-| 同 op + 同指纹 | 返回首次结果（幂等） |
-| 同 op + 异指纹 | **`ID_CONFLICT`** |
-| 新 op | 正常执行 |
+| 同 op + 同 fp | 返回首次结果（幂等，含 `REJECTED` 首次结果） |
+| 同 op + 异 fp | **`ID_CONFLICT`**：不改原结果、不产生第二次效果、额外写一条 `REJECTED(reason=id_conflict, of_op=原 op)` |
+| 新 op | 正常处理 |
 
-### 7.4 六组幂等测试（设计级）
+### 6.4 八组幂等测试（设计级）
 
-| # | 操作序列 | 期望 |
-|---|---|---|
-| I1 | `RESERVE(op=O1,5)`；再 `RESERVE(op=O1,5)` | 第二次返回首次 `reservation_id`；`reserved=5`（非 10） |
-| I2 | `CONSUME(op=O2,2)`；再 `CONSUME(op=O2,2)` | `consumed=2`（非 4） |
-| I3 | `CONSUME(op=O2,2)`；再 `CONSUME(op=O2,3)` | 第二次 `ID_CONFLICT`；`consumed` 仍 2 |
-| I4 | `CONSUME(op=O2,2)`；`CONSUME(op=O3,1)` | 两次都生效；`consumed=3` |
-| I5 | `TRANSFER(op=T1,3)`；再 `TRANSFER(op=T1,3)` | 目标不翻倍；`held` 总量不变 |
-| I6 | `RECONCILE(op=R1,3,2)`；再同参数 | 第二次幂等；`consumed` 只加一次 |
-| I7 | 一条 `REJECTED` 重试 | 返回首次拒绝结果；不产生第二次效果 |
-
----
-
-## 8. 守恒检查器 C1–C13（重新推导）
-
-### 8.1 新旧映射
-
-| 旧（014） | 新（015） | 变化 |
-|---|---|---|
-| C1 池级守恒 | **C1a（消耗型）/ C1b（占用型）** | 按类拆公式 |
-| C2 不超卖 | C2 | 不变 |
-| C3 总量恒等 | **C3a / C3b** | 公式含 consumed / occupied |
-| C4 持有可溯源 | C4 | 不变 |
-| C5 代际不倒退 | C5 | 不变 |
-| C6 按操作去重 | **C6'** | 加入指纹一致判定 |
-| C7 event_id 唯一 | C7 | 不变 |
-| C8 生命周期可追溯 | C8 | 增加 `from_bucket` 链 |
-| C9 TRANSFER 守恒 | C9 | 不变 |
-| C10 RECONCILE 不重复 | C10 | 不变 |
-| — | **C11 指纹一致** | 新增 |
-| — | **C12 RELEASE 来源合法** | 新增 |
-| — | **C13 UNKNOWN 不自动回流** | 新增 |
-
-### 8.2 公式与数值案例
-
-| 编号 | 公式 | 数值案例（P_n=80） |
-|---|---|---|
-| **C1a** 消耗型守恒 | `reserved + consumed + unknown ≤ capacity` | 0+3+0=3 ≤ 80 ✓（示例 A 末态） |
-| **C1b** 占用型守恒 | `reserved + occupied + unknown ≤ capacity` | 2+1+0=3 ≤ 80 ✓（示例 B 末态） |
-| **C2** 不超卖 | `available ≥ 0` | 77 ≥ 0 ✓ |
-| **C3a** | `available + reserved + consumed + unknown == capacity` | 77+0+3+0=80 ✓ |
-| **C3b** | `available + reserved + occupied + unknown == capacity` | 77+2+1+0=80 ✓ |
-| **C4** | 每份 held 可追到未终结 RESERVE | 构造无 RESERVE 的 CONSUME → 红 |
-| **C5** | `CONSUME.gen ≥ RESERVE.gen` | 用 gen=3 消费 gen=5 的预留 → 红 |
-| **C6'** | 同 op 不得两条生效事件，且不得跨 kind | I3 场景若生效 → 红 |
-| **C7** | `event_id` 全局唯一 | 复制事件 → 红 |
-| **C8** | RESERVE → (CONSUME\|TRANSFER\|MARK_UNKNOWN)* → (RELEASE\|EXHAUSTED\|RELEASED) | 孤儿 CONSUME → 红 |
-| **C9** | 转移前后 `Σheld` 不变；源减 == 目标增 | 只加不减（历史 bug）→ 红 |
-| **C10** | `unknown` 不被重复抵扣；`confirmed ≤ unknown` | 同 unknown 对账两次 → 红 |
-| **C11** | 同 op 的指纹必须一致；不一致必须返回 ID_CONFLICT | I3 若被当成幂等返回首次 → 红 |
-| **C12** | `RELEASE.from_bucket` 必须合法且不超该桶量；消耗型不得从 occupied 释放 | 从 consumed 释放 → 红 |
-| **C13** | `unknown` 只能经 RECONCILE 或显式 RELEASE 减少；不得自动转 available | 时间推进后 unknown 自减 → 红 |
-
-**没有弱化任何旧条件**：C1/C3 只是按类拆成两条，判定更严（各自等式必须成立）。
-
----
-
-## 9. 启动分配与运行期统一核算
-
-| 来源 | 记账 | operation_id | gen |
+| # | 序列 | 期望 | 验证点 |
 |---|---|---|---|
-| 启动分配 | `RESERVE`（pool 按 `Budget.critical`） | `boot:<boot_id>:<aid>` | 0 |
-| 运行期租约 | `RESERVE` + `CONSUME:n` + `RELEASE:from:n` | `lease:<request_id>:<action>[:<n>]` | ≥1 |
-
-分母只有一个：`T / R`。
+| I1 | `RESERVE(O1,5)` ×2 | 一次生效，返回同 `reservation_id` | RESERVE 重试 |
+| I2 | `CONSUME(O2,2)` ×2 | `consumed=2` | CONSUME 重试 |
+| I3 | `CONSUME(O2,2)` → `CONSUME(O2,3)` | 第二次 `ID_CONFLICT` | 数量冲突 |
+| I4 | `CONSUME(O2,aid=motion,2)` → `CONSUME(O2,aid=task,2)` | 第二次 `ID_CONFLICT` | aid 冲突 |
+| I5 | `RESERVE(O3,pool=normal,5)` → `RESERVE(O3,pool=safety,5)` | 第二次 `ID_CONFLICT` | pool 冲突 |
+| I6 | `TRANSFER(T1,target=perception,3)` → `TRANSFER(T1,target=task,3)` | 第二次 `ID_CONFLICT` | 目标冲突 |
+| I7 | `RECONCILE(R1,uq=3,cq=2)` → `RECONCILE(R1,uq=3,cq=1)` | 第二次 `ID_CONFLICT` | confirmed 冲突 |
+| I8 | `RECONCILE(R1,U1,...)` → `RECONCILE(R2,U1,...)`（不同 op，同一批次） | 第二次拒绝（批次已对账） | 批次不可复用 |
 
 ---
 
-## 10. 重建与能力边界
+## 7. UNKNOWN 的唯一出口（016 收紧）
+
+**第一阶段规则**：`UNKNOWN` **只能**由 `RECONCILE` 离开。
+
+| 尝试 | 结果 | 理由 |
+|---|---|---|
+| `RELEASE(from=unknown)` | **拒绝**（`illegal_source`） | 未知 = 可能仍被占用；直接释放 = 可能超卖 |
+| 时间推进自动回流 | **禁止** | 时间不是证据 |
+| `RECONCILE` 且 `confirmed=0` | 允许 → 全部退回 available | 有证据表明未发生 |
+| `RECONCILE` 失败/证据不足 | 保持 `UNKNOWN` | 保守 |
+
+**若未来要允许人工释放 UNKNOWN**，必须先定义：授权主体、所需证据（执行停止证明）、如何排除"仍在执行"、是否新增独立事件、如何防误释放导致超卖。**在定义齐之前不开放。**
+
+---
+
+## 8. REJECTED 与重建（016 修复）
+
+### 8.1 问题
+
+015 §10 说"rebuild 跳过 REJECTED"，但 §7.4 又要求"被拒操作重试返回首次拒绝结果"。若重建完全跳过，幂等索引里就没有这条记录，重试会在条件变化后**被重新执行**——同一业务意图产生两种结果。
+
+### 8.2 修法：数量派生跳过，幂等索引保留
 
 ```
-rebuild(events): 跳过 REJECTED；按 (operation_id, fingerprint) 去重；
-    指纹冲突 → replay_anomaly；前置不满足 → replay_anomaly；
-    不删除、不修补，只记录。
+rebuild(events):
+    for e in events (按 at_us, event_id):
+        if e.kind == REJECTED:
+            幂等索引[e.operation_id] = (e.fingerprint, "REJECTED:" + e.reason)   # ← 保留
+            continue                                                             # ← 不影响数量
+        if e.operation_id in 幂等索引:
+            if 指纹相同: 记 replay_duplicate，跳过
+            else:        记 replay_conflict，跳过
+        else:
+            应用(e)；幂等索引[e.operation_id] = (e.fingerprint, "APPLIED")
 ```
 
-| 层面 | 保证 |
+| 项 | 结论 |
 |---|---|
-| 进程内存异常安全 | 单条 append 失败即不入账 |
-| **进程崩溃** | **不恢复**（内存对象） |
-| **持久化** | **无** |
+| REJECTED 是否影响资源数量 | **否** |
+| REJECTED 是否属于不可变记录 | **是**（仍追加、仍审计） |
+| REJECTED 是否进入幂等索引 | **是**（否则重试会重放） |
+| 如何区分 | `kind == REJECTED` 且索引值以 `REJECTED:` 开头 |
+| `ID_CONFLICT` 是否独立记录 | **是**：额外一条 `REJECTED(reason=id_conflict, of_op=原 op)`，**不改原操作结果** |
+
+### 8.3 操作序列示例
+
+```
+t1 CONSUME(O9, qty=2) → 生效（consumed=2）
+t2 同 O9 qty=2 重试    → 幂等，返回首次
+t3 CONSUME(O9, qty=3)  → ID_CONFLICT，写 REJECTED(id_conflict, of_op=O9)
+t4 重建                → 索引里 O9 = (fp(qty=2), APPLIED)；数量只算 t1
+t5 条件变化后重试 O9 qty=2 → 仍返回首次结果（不因条件变化而重放）
+```
+
+---
+
+## 9. 守恒检查器 C1–C13（016 定稿）
+
+| 编号 | 条件 | 正常案例（PASS） | 负控制（FAIL） | 需要字段 |
+|---|---|---|---|---|
+| **C1a** | 消耗型：`reserved+consumed+unknown ≤ capacity` | 示例 A 末态 `0+3+0=3≤80` | 手工把 consumed 记 81 → FAIL | — |
+| **C1b** | 占用型：`reserved+occupied+unknown ≤ capacity` | 示例 B 末态 `2+1+0=3≤80` | occupied 记 79 且 reserved 5 → FAIL | — |
+| **C2** | `available ≥ 0` | 示例 A `77` | 超额 RESERVE 使 available=-1 → FAIL | — |
+| **C3a** | 消耗型：`available+reserved+consumed+unknown == capacity` | `77+0+3+0=80` | 删一条 RELEASE → 等式破 → FAIL | — |
+| **C3b** | 占用型：`available+reserved+occupied+unknown == capacity` | `77+2+0+1+0=80` | 只减 occupied 不加 available → FAIL | — |
+| **C3c** | 逐预留：`qty == r+o+c+u+rel` | 示例 B `5=2+1+0+0+2` | 015 的错公式 → 算得 `5≠0+...` → FAIL | 五桶 |
+| **C4** | 每份 held 可追到未终结 RESERVE | 正常链路 | 手工写无 RESERVE 的 CONSUME → FAIL | `origin_request_id` |
+| **C5** | `CONSUME.gen ≥ RESERVE.gen` | 同代际 | 用旧 gen 消费 → FAIL | `gen` |
+| **C6** | 同一 `operation_id` 不得两条生效事件；不得跨 `kind` | I1 幂等 | 同 op 先 RESERVE 再 CONSUME → FAIL | `operation_id`,`kind` |
+| **C7** | `event_id` 全局唯一 | 正常 | 复制一条改内容不改 id → FAIL | `event_id` |
+| **C8** | 状态由桶派生且转换合法（§3.5） | 示例 E 为 `IN_USE` | 把 `occupied>0` 的预留标 `RELEASED` → FAIL | 五桶 |
+| **C9** | TRANSFER 前后 `Σheld` 不变；源减==目标增；同 class | 示例 G `5→5` | 只加不减 → FAIL | `target_reservation_id` |
+| **C10** | 同一 `unknown_batch_id` 只成功对账一次；`confirmed ≤ unknown` | 示例 C | I8 同批次两次对账 → FAIL | `unknown_batch_id` |
+| **C11** | 同 op 指纹一致；异指纹必须 `ID_CONFLICT` | I3 得 conflict | 异指纹被当幂等返回首次 → FAIL | `fingerprint` |
+| **C12** | `RELEASE.from_bucket` 合法且不超该桶；不得从 consumed/unknown 释放 | 示例 A 从 reserved | `from=unknown` → FAIL | `from_bucket` |
+| **C13** | UNKNOWN 只能经 RECONCILE 退出；不自动回流；不允许普通 RELEASE | 示例 C/D | 时间推进后 unknown 自减 → FAIL | `unknown_batch_id` |
+
+**新增字段需求（C4 明确）**：为证明"每份 held 可溯源"，`Event` 需增加 `origin_request_id`（RESERVE 时写入，后续事件继承），否则 C4 只能靠外部推断。
+
+**没有弱化任何旧条件**：C1/C3 分两类各自等式；C3c 是 016 新增的"逐预留恒等"，比池级更严。
+
+---
+
+## 10. 第一阶段范围声明（统一引用）
+
+| 项 | 内容 |
+|---|---|
+| 实现的资源类型 | **仅消耗型：`cpu`、`bus`** |
+| 占用型（`ram`、`slot`） | **仅设计定义**，`NOT_IMPLEMENTED_PHASE1` |
+| TRANSFER | 仅 `consumable reserved → reserved`；占用型转移 `NOT_IMPLEMENTED_PHASE1` |
+| UNKNOWN 出口 | 仅 `RECONCILE` |
+| 持久化 | 无 |
+| 崩溃恢复 | 无 |
 
 ---
 
 ## 11. 未决
 
-| # | 事项 | 说明 |
-|---|---|---|
-| D20 | `UNKNOWN_TTL` | 超期只告警 |
-| D21 | `REJECTED` 是否计入 records/trace_hash | 影响基线 hash |
-| D22 | C1–C13 编号是否并入 R2–R11 | 编号体系待定 |
-| **D34** | 消耗型是否允许"未用预留直接过期回收"（不回 available 还是回） | 影响窗口结束语义 |
-| **D35** | 占用型 `RELEASE(from=occupied)` 是否需要一个独立"终止占用"确认 | 与 Safety 的 HOLD 交互 |
+| # | 事项 |
+|---|---|
+| D20 | `UNKNOWN_TTL`（仅告警） |
+| D21 | `REJECTED` 是否计入 `records`/`trace_hash`（016 建议：计入，因其进入幂等索引） |
+| D22 | C1–C13 是否并入 R2–R11 编号体系 |
+| D34 | 消耗型"未用预留到期"：作废还是退回 available |
+| D35 | 占用型"终止占用"是否需要独立确认（第一阶段不实现占用型，可延后） |
+| **D36** | 指纹严格模式拒绝未知字段，未来加字段是否需要 `v2`（建议：是） |
