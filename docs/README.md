@@ -1,5 +1,9 @@
 # HARA 文档索引（对外发布位置）
 
+> ⚠️ **`packages/*.md` 是各轮交付快照**，其中内联的源码片段属于**当时**的版本。
+> **当前源码以 `hara_sim/` 为准**；两者不一致时，看 `hara_sim/` 与 `git log`，不要以快照里的代码片段判断现状。
+> 版本对照见 [version-consistency-024.md](specs/version-consistency-024.md)。
+
 本目录是**唯一对外发布位置**。本地工作副本在 `01-文档/AI与技术/`，但**以本目录为准**（避免两份漂移）。
 
 ## 固定路径（给外部审阅者直接引用）
@@ -64,6 +68,7 @@ docs/
 | [ledger-test-report.md](specs/ledger-test-report.md) | **Ledger 第一阶段测试报告**：65 条明细、11 条负控制、未实现清单 |
 | [ledger-test-report-023.md](specs/ledger-test-report-023.md) | **测试报告（023 修复后）**：101 条明细、新增 36 条、回归 50 条 |
 | [protocol-revision-023.md](specs/protocol-revision-023.md) | **023 协议修订记录**：双审计问题 / 代际实时校验 / 归属 / 负桶 / CONTEXT 幂等 / 创建 ID |
+| [version-consistency-024.md](specs/version-consistency-024.md) | **023 版本一致性核验**：commit/父/分支/status/变更清单/raw 取证/逐项行号 |
 | [ledger-audit-external-20261129.md](specs/ledger-audit-external-20261129.md) | **外部独立审计原文**（Claude Opus 5.5，审计对象 commit `71b6d11`）：3 个 P0 + 5 个 P1 + 4 个 P2，**缺陷尚未修复** |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
