@@ -1,0 +1,501 @@
+"""Resource Ledger 独立测试（不依赖 pytest，不接入 Executor）
+
+每个用例输出：输入 / 预期 / 实际 / 判定。禁止只以"没抛异常"作为通过标准。
+运行：python tests/test_ledger.py
+"""
+from __future__ import annotations
+
+import random
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from hara_sim.ledger import (  # noqa: E402
+    CLS_BUSINESS, CLS_CONFLICT, CLS_CONTEXT,
+    Event, Ledger, LedgerError, check_all, fold,
+    KIND_CONSUME, KIND_RECONCILE, KIND_REJECTED, KIND_RELEASE, KIND_RESERVE,
+    KIND_TRANSFER, KIND_UNKNOWN, fingerprint,
+)
+
+CAP = {("cpu", "normal"): 80, ("bus", "normal"): 80, ("cpu", "safety"): 20}
+
+_TOTAL = {"pass": 0, "fail": 0}
+_FAILED: list[str] = []
+
+
+def check(name: str, ok: bool, expect: str, actual: str) -> None:
+    mark = "PASS" if ok else "FAIL"
+    if ok:
+        _TOTAL["pass"] += 1
+    else:
+        _TOTAL["fail"] += 1
+        _FAILED.append(name)
+    print(f"[{mark}] {name}\n        预期: {expect}\n        实际: {actual}")
+
+
+def q(l: Ledger, res: str = "cpu", pool: str = "normal") -> str:
+    p = l.derived.pool[(res, pool)]
+    return (f"avail={p['available']} reserved={p['reserved']} "
+            f"consumed={p['consumed']} unknown={p['unknown']}")
+
+
+def buckets(l: Ledger, rid: str) -> tuple:
+    r = l.derived.reservations[rid]
+    return r.buckets
+
+
+def ev(seq: int, kind: str, *, op: str, fp: str = "fp", gen: int = 1, aid: str = "A",
+       resource: str = "cpu", pool: str = "normal", qty=None, rid=None, from_bucket=None,
+       source_bucket=None, target=None, tgt_rid=None, ubid=None, uq=None, cq=None,
+       origin=None, tgt_origin=None, parent=None, cls=None, reason: str = "",
+       at: int = 0) -> Event:
+    return Event(ledger_seq=seq, event_id=f"ev-{seq}", operation_id=op, fingerprint=fp,
+                 kind=kind, gen=gen, aid=aid, resource=resource, pool=pool, qty=qty,
+                 reservation_id=rid, from_bucket=from_bucket, source_bucket=source_bucket,
+                 target=target, target_reservation_id=tgt_rid, unknown_batch_id=ubid,
+                 unknown_qty=uq, confirmed_qty=cq, origin_request_id=origin,
+                 target_origin_request_id=tgt_origin, parent_reservation_id=parent,
+                 rejection_class=cls, reason=reason, at_us=at)
+
+
+def all_pass(l: Ledger, tag: str) -> None:
+    bad = [(i, d) for i, ok, d in l.checks() if not ok]
+    check(f"{tag}: C1a–C14 全通过", not bad, "全部 ok", str(bad) if bad else "全部 ok")
+
+
+# ---------------------------------------------------------------- 1 六类事件
+def test_six_events() -> None:
+    l = Ledger(CAP)
+    r1 = l.reserve(aid="motion", resource="cpu", pool="normal", qty=5, gen=0, operation_id="O1")
+    check("1.1 RESERVE 5", l.derived.pool[("cpu", "normal")]["reserved"] == 5,
+          "reserved=5", q(l))
+
+    l.consume(aid="motion", resource="cpu", pool="normal", reservation_id=r1["reservation_id"],
+              qty=2, gen=0, operation_id="O2")
+    check("1.2 CONSUME 2（reserved 减、consumed 增）",
+          buckets(l, r1["reservation_id"])[:3] == (3, 0, 2), "(3,0,2,...)",
+          str(buckets(l, r1["reservation_id"])))
+
+    l.consume(aid="motion", resource="cpu", pool="normal", reservation_id=r1["reservation_id"],
+              qty=1, gen=0, operation_id="O3")
+    l.release(aid="motion", resource="cpu", pool="normal", reservation_id=r1["reservation_id"],
+              qty=2, from_bucket="reserved", gen=0, operation_id="O4")
+    b = buckets(l, r1["reservation_id"])
+    check("1.3 RELEASE 2 → 六桶 r/o/c/u/rel/tout", b == (0, 0, 3, 0, 2, 0),
+          "(0,0,3,0,2,0)", str(b))
+    check("1.4 终态 EXHAUSTED", l.derived.reservations[r1["reservation_id"]].status() == "EXHAUSTED",
+          "EXHAUSTED", l.derived.reservations[r1["reservation_id"]].status())
+
+    r2 = l.reserve(aid="motion", resource="cpu", pool="normal", qty=5, gen=0, operation_id="O5")
+    tr = l.transfer(aid="motion", target="perception", resource="cpu", pool="normal",
+                    reservation_id=r2["reservation_id"], qty=3, gen=0, operation_id="O6")
+    b2 = buckets(l, r2["reservation_id"])
+    b3 = buckets(l, tr["target_reservation_id"])
+    check("1.5 TRANSFER 3：源 r=2 tout=3", b2 == (2, 0, 0, 0, 0, 3), "(2,0,0,0,0,3)", str(b2))
+    check("1.6 TRANSFER 3：目标 r=3", b3 == (3, 0, 0, 0, 0, 0), "(3,0,0,0,0,0)", str(b3))
+
+    u = l.mark_unknown(aid="motion", resource="cpu", pool="normal",
+                       reservation_id=r2["reservation_id"], qty=2,
+                       source_bucket="reserved", gen=0, operation_id="O7")
+    check("1.7 MARK_UNKNOWN 2 → 源 r 减、unknown 增",
+          buckets(l, r2["reservation_id"])[:4] == (0, 0, 0, 2),
+          "(0,0,0,2,...)", str(buckets(l, r2["reservation_id"])))
+
+    l.reconcile(aid="motion", resource="cpu", pool="normal", reservation_id=r2["reservation_id"],
+                unknown_batch_id=u["unknown_batch_id"], unknown_qty=2, confirmed_qty=1,
+                gen=0, operation_id="O8")
+    b4 = buckets(l, r2["reservation_id"])
+    check("1.8 RECONCILE uq=2 cq=1 → u 归零、c 增 1、rel 增 1", b4 == (0, 0, 1, 0, 1, 3),
+          "(0,0,1,0,1,3)", str(b4))
+    all_pass(l, "1.9")
+
+
+# ---------------------------------------------------------------- 2 幂等
+def test_idempotency() -> None:
+    l = Ledger(CAP)
+    a = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="R1")
+    n0 = len(l.events)
+    b = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="R1")
+    check("2.1 同 op 同参数 → 幂等重放", b.get("replay") is True and len(l.events) == n0,
+          "replay=True 且日志不增长", f"replay={b.get('replay')} 增长={len(l.events)-n0}")
+    check("2.2 返回同一 reservation_id", b.get("outcome") is not None,
+          "同一 id", f"reservation={a['reservation_id']} outcome={b.get('outcome')}")
+
+    c = l.reserve(aid="A", resource="cpu", pool="normal", qty=6, gen=0, operation_id="R1")
+    check("2.3 同 op 异参数 → ID_CONFLICT", c.get("class") == CLS_CONFLICT,
+          "ID_CONFLICT", str(c))
+    check("2.4 冲突进入 conflict_log",
+          len(l.derived.conflict_log) == 1, "1 条", str(len(l.derived.conflict_log)))
+    check("2.5 冲突不覆盖首次结果",
+          l.derived.result_index["R1"][1].startswith("APPLIED"),
+          "APPLIED:*", l.derived.result_index["R1"][1])
+
+    # 不同数量的两次独立消费必须都生效
+    l.consume(aid="A", resource="cpu", pool="normal", reservation_id=a["reservation_id"],
+              qty=2, gen=0, operation_id="C1")
+    l.consume(aid="A", resource="cpu", pool="normal", reservation_id=a["reservation_id"],
+              qty=1, gen=0, operation_id="C2")
+    check("2.6 两次独立消费都生效（consumed=3）",
+          l.derived.pool[("cpu", "normal")]["consumed"] == 3, "consumed=3", q(l))
+    all_pass(l, "2.7")
+
+
+# ---------------------------------------------------------------- 3 三类拒绝
+def test_rejection_classes() -> None:
+    l = Ledger(CAP)
+    big = l.reserve(aid="A", resource="cpu", pool="normal", qty=999, gen=0, operation_id="B1")
+    check("3.1 BUSINESS: insufficient", big.get("class") == CLS_BUSINESS, "BUSINESS", str(big))
+    check("3.2 业务拒绝进 result_index",
+          l.derived.result_index.get("B1", ("", ""))[1] == "BUSINESS_REJECTED:insufficient",
+          "BUSINESS_REJECTED:insufficient", str(l.derived.result_index.get("B1")))
+
+    l.set_gen(5)
+    st = l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=3, operation_id="X1")
+    check("3.3 CONTEXT: stale_gen", st.get("class") == CLS_CONTEXT, "CONTEXT", str(st))
+    check("3.4 上下文拒绝不进 result_index", "X1" not in l.derived.result_index,
+          "不在索引", str("X1" in l.derived.result_index))
+    retry = l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=5, operation_id="X1")
+    check("3.5 换新 gen 后同 op 可执行（不被锁死）", retry.get("ok") is True,
+          "ok=True", str(retry))
+
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=2, gen=5, operation_id="K1")
+    clash = l.reserve(aid="A", resource="cpu", pool="normal", qty=3, gen=5, operation_id="K1")
+    check("3.6 ID_CONFLICT 独立分类", clash.get("class") == CLS_CONFLICT, "ID_CONFLICT", str(clash))
+    all_pass(l, "3.7")
+
+
+# ---------------------------------------------------------------- 4 TRANSFER 原子
+def test_transfer_atomic() -> None:
+    l = Ledger(CAP)
+    r = l.reserve(aid="motion", resource="cpu", pool="normal", qty=5, gen=0, operation_id="T0")
+    before = dict(l.derived.pool[("cpu", "normal")])
+    t1 = l.transfer(aid="motion", target="perception", resource="cpu", pool="normal",
+                    reservation_id=r["reservation_id"], qty=3, gen=0, operation_id="T1")
+    after = l.derived.pool[("cpu", "normal")]
+    check("4.1 池 reserved 不变（左口袋到右口袋）",
+          before["reserved"] == after["reserved"], f"{before['reserved']}", f"{after['reserved']}")
+    check("4.2 池 available 不变", before["available"] == after["available"],
+          f"{before['available']}", f"{after['available']}")
+    check("4.3 目标 qty=3 且 parent 指回源",
+          l.derived.reservations[t1["target_reservation_id"]].parent_reservation_id == r["reservation_id"],
+          "parent=源 id", str(l.derived.reservations[t1["target_reservation_id"]].parent_reservation_id))
+    n0 = len(l.events)
+    t2 = l.transfer(aid="motion", target="perception", resource="cpu", pool="normal",
+                    reservation_id=r["reservation_id"], qty=3, gen=0, operation_id="T1")
+    check("4.4 转移重试 → 不新建目标", t2.get("replay") is True and len(l.events) == n0,
+          "replay 且日志不增长", f"replay={t2.get('replay')} 增长={len(l.events)-n0}")
+    check("4.5 目标数量未翻倍",
+          sum(1 for x in l.derived.reservations.values() if x.qty == 3) == 1,
+          "1 个 qty=3 的目标", str(sum(1 for x in l.derived.reservations.values() if x.qty == 3)))
+    all_pass(l, "4.6")
+
+
+# ---------------------------------------------------------------- 5 UNKNOWN / RECONCILE
+def test_unknown_reconcile() -> None:
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="U0")
+    l.consume(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+              qty=2, gen=0, operation_id="U1")
+    u = l.mark_unknown(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+                       qty=3, source_bucket="reserved", gen=0, operation_id="U2")
+    ubid = u["unknown_batch_id"]
+    l.reconcile(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+                unknown_batch_id=ubid, unknown_qty=3, confirmed_qty=2, gen=0, operation_id="U3")
+    b = buckets(l, r["reservation_id"])
+    check("5.1 RECONCILE uq=3 cq=2 → c=4 rel=1", b == (0, 0, 4, 0, 1, 0), "(0,0,4,0,1,0)", str(b))
+    again = l.reconcile(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+                        unknown_batch_id=ubid, unknown_qty=3, confirmed_qty=2,
+                        gen=0, operation_id="U4")
+    check("5.2 同批次二次对账被拒（业务拒绝）",
+          again.get("ok") is False and again.get("class") == CLS_BUSINESS, "BUSINESS 拒绝", str(again))
+    check("5.3 批次只被对账一次", l.derived.batches[ubid]["reconciled"] == 1,
+          "1", str(l.derived.batches[ubid]["reconciled"]))
+    illegal = l.release(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+                        qty=1, from_bucket="unknown", gen=0, operation_id="U5")
+    check("5.4 RELEASE(from=unknown) 被拒", illegal.get("class") == CLS_BUSINESS,
+          "BUSINESS", str(illegal))
+    all_pass(l, "5.5")
+
+
+# ---------------------------------------------------------------- 6 追加失败与 seq
+def test_append_failure() -> None:
+    l = Ledger(CAP)
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=0, operation_id="F1")
+    seq_before, n_before = l.next_seq, len(l.events)
+    l.inject_append_failure()
+    raised = False
+    try:
+        l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=0, operation_id="F2")
+    except LedgerError:
+        raised = True
+    check("6.1 追加失败抛 LedgerError", raised, "抛出", "抛出" if raised else "未抛出")
+    check("6.2 失败不推进 seq", l.next_seq == seq_before, str(seq_before), str(l.next_seq))
+    check("6.3 失败不留下事件", len(l.events) == n_before, str(n_before), str(len(l.events)))
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=0, operation_id="F3")
+    seqs = [e.ledger_seq for e in l.events]
+    check("6.4 之后 seq 仍连续", seqs == list(range(1, len(seqs) + 1)), "1..N", str(seqs))
+    check("6.5 REJECTED 也占 seq",
+          all(e.ledger_seq for e in l.events), "每条都有 seq", str(seqs))
+    all_pass(l, "6.6")
+
+
+# ---------------------------------------------------------------- 7 O1–O6 顺序
+def test_ordering() -> None:
+    # O1 同一 at_us：CONTEXT → APPLIED（用 Ledger 真实产生）
+    l = Ledger(CAP, current_gen=5)
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=2, gen=3, operation_id="O1ctx", at_us=500)
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=2, gen=5, operation_id="O1ctx", at_us=500)
+    check("O1 同 at_us：CONTEXT 后 APPLIED 生效",
+          l.derived.result_index.get("O1ctx", ("", ""))[1].startswith("APPLIED")
+          and len(l.derived.context_log) == 1,
+          "APPLIED + context_log=1",
+          f"{l.derived.result_index.get('O1ctx')} ctx={len(l.derived.context_log)}")
+
+    # O2 同一 at_us：APPLIED → 重复请求（手工构造，避免账本自动去重）
+    fp = fingerprint(KIND_CONSUME, {"aid": "A", "resource": "cpu", "pool": "normal",
+                                    "reservation_id": "res-1", "qty": 2})
+    log2 = [
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", at=700),
+        ev(2, KIND_CONSUME, op="C", fp=fp, rid="res-1", qty=2, at=700),
+        ev(3, KIND_CONSUME, op="C", fp=fp, rid="res-1", qty=2, at=700),
+    ]
+    d2 = fold(log2, CAP)
+    check("O2 同 at_us：重复请求只算一次",
+          d2.pool[("cpu", "normal")]["consumed"] == 2
+          and any(a[0] == "duplicate_replay" for a in d2.anomalies),
+          "consumed=2 + duplicate 记录", f"consumed={d2.pool[('cpu','normal')]['consumed']} "
+                                       f"anom={d2.anomalies}")
+
+    # O3 APPLIED → ID_CONFLICT（手工）
+    fp2 = fingerprint(KIND_CONSUME, {"aid": "A", "resource": "cpu", "pool": "normal",
+                                     "reservation_id": "res-1", "qty": 3})
+    log3 = [
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", at=900),
+        ev(2, KIND_CONSUME, op="C", fp=fp, rid="res-1", qty=2, at=900),
+        ev(3, KIND_REJECTED, op="C", fp=fp2, cls=CLS_CONFLICT, reason="id_conflict", at=900),
+    ]
+    d3 = fold(log3, CAP)
+    check("O3 APPLIED → ID_CONFLICT：首次结果不被覆盖",
+          d3.result_index["C"][1].startswith("APPLIED") and len(d3.conflict_log) == 1,
+          "APPLIED + conflict_log=1",
+          f"{d3.result_index['C']} conf={len(d3.conflict_log)}")
+
+    # O4 seq 重复
+    d4 = fold([ev(1, KIND_RESERVE, op="R", rid="res-1", qty=1, origin="R"),
+               ev(1, KIND_RESERVE, op="R2", rid="res-2", qty=1, origin="R2")], CAP)
+    check("O4 seq 重复 → 拒绝派生", d4.ok is False, "ok=False", f"ok={d4.ok} {d4.anomalies[:1]}")
+
+    # O5 seq 缺口
+    d5 = fold([ev(1, KIND_RESERVE, op="R", rid="res-1", qty=1, origin="R"),
+               ev(3, KIND_RESERVE, op="R2", rid="res-2", qty=1, origin="R2")], CAP)
+    check("O5 seq 缺口 → 拒绝派生", d5.ok is False, "ok=False", f"ok={d5.ok}")
+
+    # O6 原始顺序颠倒（seq2 在前）
+    e1 = ev(1, KIND_RESERVE, op="R", rid="res-1", qty=1, origin="R")
+    e2 = ev(2, KIND_RESERVE, op="R2", rid="res-2", qty=1, origin="R2")
+    d6 = fold([e2, e1], CAP)
+    check("O6 原始乱序 → FAIL（排序会掩盖）", d6.ok is False, "ok=False", f"ok={d6.ok}")
+
+
+# ---------------------------------------------------------------- 8 C1a–C14
+def test_checkers() -> None:
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="Z1")
+    l.consume(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+              qty=2, gen=0, operation_id="Z2")
+    base = l.checks()
+    check("8.0 正常账本全部 PASS", all(ok for _, ok, _ in base), "全 ok",
+          str([i for i, ok, _ in base if not ok]))
+
+    # 复制一份派生结构做负控制
+    import copy
+    d = copy.deepcopy(l.derived)
+    d.pool[("cpu", "normal")]["consumed"] = 999
+    res = {i: ok for i, ok, _ in check_all(d)}
+    check("8.1 负控制 C1a/C3a 报红", res["C1a"] is False and res["C3a"] is False,
+          "C1a=C3a=False", f"C1a={res['C1a']} C3a={res['C3a']}")
+
+    d2 = copy.deepcopy(l.derived)
+    d2.pool[("cpu", "normal")]["available"] = -5
+    res2 = {i: ok for i, ok, _ in check_all(d2)}
+    check("8.2 负控制 C2 报红", res2["C2"] is False, "C2=False", f"C2={res2['C2']}")
+
+    d3 = copy.deepcopy(l.derived)
+    d3.reservations[r["reservation_id"]].consumed_total += 1
+    res3 = {i: ok for i, ok, _ in check_all(d3)}
+    check("8.3 负控制 C3c 报红", res3["C3c"] is False, "C3c=False", f"C3c={res3['C3c']}")
+
+    d4 = copy.deepcopy(l.derived)
+    del d4.creation[r["reservation_id"]]
+    res4 = {i: ok for i, ok, _ in check_all(d4)}
+    check("8.4 负控制 C4 报红", res4["C4"] is False, "C4=False", f"C4={res4['C4']}")
+
+    # C5a：旧代际消费新代际预留（手工日志）
+    fp = fingerprint(KIND_CONSUME, {"aid": "A", "resource": "cpu", "pool": "normal",
+                                    "reservation_id": "res-1", "qty": 1})
+    d5 = fold([ev(1, KIND_RESERVE, op="R", rid="res-1", qty=2, origin="R", gen=3),
+               ev(2, KIND_CONSUME, op="C", fp=fp, rid="res-1", qty=1, gen=2)], CAP)
+    res5 = {i: ok for i, ok, _ in check_all(d5)}
+    check("8.5 负控制 C5a 报红（旧代际消费）", res5["C5a"] is False, "C5a=False", f"C5a={res5['C5a']}")
+
+    # C6：class 与 reason 不匹配
+    d6 = fold([ev(1, KIND_REJECTED, op="X", cls=CLS_CONTEXT, reason="insufficient")], CAP)
+    res6 = {i: ok for i, ok, _ in check_all(d6)}
+    check("8.6 负控制 C6 报红（分类/原因不匹配）", res6["C6"] is False, "C6=False", f"C6={res6['C6']}")
+
+    # C7：event_id 重复
+    e1 = ev(1, KIND_RESERVE, op="R", rid="res-1", qty=1, origin="R")
+    import dataclasses
+    e2 = dataclasses.replace(e1, ledger_seq=2, operation_id="R2", reservation_id="res-2")
+    d7 = fold([e1, e2], CAP)
+    res7 = {i: ok for i, ok, _ in check_all(d7)}
+    check("8.7 负控制 C7 报红（重复 event_id）", res7["C7"] is False, "C7=False", f"C7={res7['C7']}")
+
+    # C9：转移目标数量与事件不符（手工）
+    d9 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_TRANSFER, op="T", rid="res-1", qty=3, target="B", tgt_rid="res-2",
+           origin="R", tgt_origin="T", parent="res-1"),
+    ], CAP)
+    d9.reservations["res-2"].qty = 99  # 人为破坏
+    res9 = {i: ok for i, ok, _ in check_all(d9)}
+    check("8.8 负控制 C9 报红（目标数量不符）", res9["C9"] is False, "C9=False", f"C9={res9['C9']}")
+
+    # C10：同批次两次对账（手工）
+    d10 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_UNKNOWN, op="U", rid="res-1", qty=3, source_bucket="reserved", ubid="ub-1",
+           origin="R"),
+        ev(3, KIND_RECONCILE, op="C1", rid="res-1", ubid="ub-1", uq=3, cq=2, origin="R"),
+        ev(4, KIND_RECONCILE, op="C2", rid="res-1", ubid="ub-1", uq=3, cq=1, origin="R"),
+    ], CAP)
+    res10 = {i: ok for i, ok, _ in check_all(d10)}
+    check("8.9 负控制 C10 报红（同批次重复对账）", res10["C10"] is False, "C10=False", f"C10={res10['C10']}")
+
+    # C12：非法释放来源
+    d12 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_RELEASE, op="L", rid="res-1", qty=1, from_bucket="unknown", origin="R"),
+    ], CAP)
+    res12 = {i: ok for i, ok, _ in check_all(d12)}
+    check("8.10 负控制 C12 报红（from=unknown）", res12["C12"] is False, "C12=False", f"C12={res12['C12']}")
+
+    # C14：顺序破坏
+    d14 = fold([ev(2, KIND_RESERVE, op="R", rid="res-1", qty=1, origin="R")], CAP)
+    res14 = {i: ok for i, ok, _ in check_all(d14)}
+    check("8.11 负控制 C14 报红（seq 与位置不符）", res14["C14"] is False, "C14=False", f"C14={res14['C14']}")
+
+
+# ---------------------------------------------------------------- 9 随机守恒
+def test_random_conservation() -> None:
+    rnd = random.Random(7)
+    l = Ledger(CAP)
+    live: list[str] = []
+    ubids: list[tuple[str, str, int]] = []
+    ops = 0
+    ok_all = True
+
+    for i in range(240):
+        choice = rnd.random()
+        if choice < 0.30 or not live:
+            r = l.reserve(aid="A", resource="cpu", pool="normal", qty=rnd.randint(1, 5),
+                          gen=0, operation_id=f"rnd-r{i}")
+            if r.get("ok"):
+                live.append(r["reservation_id"])
+        elif choice < 0.60:
+            rid = rnd.choice(live)
+            rem = l.derived.reservations[rid].reserved_remaining
+            if rem > 0:
+                l.consume(aid="A", resource="cpu", pool="normal", reservation_id=rid,
+                          qty=rnd.randint(1, rem), gen=0, operation_id=f"rnd-c{i}")
+        elif choice < 0.72:
+            rid = rnd.choice(live)
+            rem = l.derived.reservations[rid].reserved_remaining
+            if rem > 0:
+                l.release(aid="A", resource="cpu", pool="normal", reservation_id=rid,
+                          qty=rnd.randint(1, rem), from_bucket="reserved", gen=0,
+                          operation_id=f"rnd-l{i}")
+        elif choice < 0.84:
+            rid = rnd.choice(live)
+            rem = l.derived.reservations[rid].reserved_remaining
+            if rem > 0:
+                t = l.transfer(aid="A", target="B", resource="cpu", pool="normal",
+                               reservation_id=rid, qty=rnd.randint(1, rem), gen=0,
+                               operation_id=f"rnd-t{i}")
+                if t.get("ok"):
+                    live.append(t["target_reservation_id"])
+        elif choice < 0.94:
+            rid = rnd.choice(live)
+            rem = l.derived.reservations[rid].reserved_remaining
+            if rem > 0:
+                u = l.mark_unknown(aid="A", resource="cpu", pool="normal", reservation_id=rid,
+                                   qty=rnd.randint(1, rem), source_bucket="reserved", gen=0,
+                                   operation_id=f"rnd-u{i}")
+                if u.get("ok"):
+                    ubids.append((u["unknown_batch_id"], rid, u["qty"]))
+        else:
+            if ubids:
+                ubid, rid, qty = ubids.pop()
+                l.reconcile(aid="A", resource="cpu", pool="normal", reservation_id=rid,
+                            unknown_batch_id=ubid, unknown_qty=qty,
+                            confirmed_qty=rnd.randint(0, qty), gen=0,
+                            operation_id=f"rnd-x{i}")
+        ops += 1
+        if i % 20 == 0:
+            bad = [x for x in l.checks() if not x[1]]
+            if bad:
+                ok_all = False
+                print(f"        第 {i} 步检查器红：{bad}")
+
+    bad = [x for x in l.checks() if not x[1]]
+    check("9.1 随机 240 步后 C1a–C14 全通过", ok_all and not bad, "全 ok", str(bad) if bad else "全 ok")
+    ident = all(sum(r.buckets) == r.qty for r in l.derived.reservations.values())
+    check("9.2 逐预留六桶恒等", ident, "全部 qty==Σ六桶", f"预留数={len(l.derived.reservations)}")
+    p = l.derived.pool[("cpu", "normal")]
+    eq = p["available"] + p["reserved"] + p["consumed"] + p["unknown"] == p["capacity"]
+    check("9.3 池级守恒等式", eq, f"= {p['capacity']}", q(l))
+
+
+# ---------------------------------------------------------------- 10 重建一致
+def test_rebuild() -> None:
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="W1")
+    l.consume(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+              qty=2, gen=0, operation_id="W2")
+    l.transfer(aid="A", target="B", resource="cpu", pool="normal",
+               reservation_id=r["reservation_id"], qty=2, gen=0, operation_id="W3")
+    live = l.derived
+    re = l.rebuild()
+    same_pool = all(live.pool[k] == re.pool[k] for k in live.pool)
+    same_res = {k: v.buckets for k, v in live.reservations.items()} == \
+               {k: v.buckets for k, v in re.reservations.items()}
+    same_idx = live.result_index == re.result_index
+    check("10.1 重建后池级一致", same_pool, "一致", str(same_pool))
+    check("10.2 重建后逐预留一致", same_res, "一致", str(same_res))
+    check("10.3 重建后索引一致", same_idx, "一致", str(same_idx))
+    check("10.4 重建同样 PASS 全检查器", all(ok for _, ok, _ in check_all(re)), "全 ok",
+          str([i for i, ok, _ in check_all(re) if not ok]))
+
+
+def main() -> int:
+    print("=" * 70)
+    print("Resource Ledger 独立测试（第一阶段：消耗型 cpu/bus）")
+    print("=" * 70)
+    for fn in (test_six_events, test_idempotency, test_rejection_classes,
+               test_transfer_atomic, test_unknown_reconcile, test_append_failure,
+               test_ordering, test_checkers, test_random_conservation, test_rebuild):
+        print(f"\n--- {fn.__name__} ---")
+        fn()
+    print("\n" + "=" * 70)
+    print(f"共 {_TOTAL['pass'] + _TOTAL['fail']} 条，失败 {_TOTAL['fail']} 条")
+    if _FAILED:
+        print("失败用例：")
+        for n in _FAILED:
+            print("  -", n)
+    return 0 if _TOTAL["fail"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

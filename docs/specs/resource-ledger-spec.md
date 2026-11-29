@@ -587,7 +587,7 @@ def rebuild(events_in_append_order):
 | 1 | `ledger_seq` 由 **Ledger 生成**，调用方不得提供 |
 | 2 | 每条**成功追加**的事件获得唯一 `ledger_seq` |
 | 3 | 严格单调递增，从 1 开始，步长 1（不允许空洞） |
-| 4 | 重建**只按 `ledger_seq` 排序** |
+| 4 | 重建**按原始追加顺序逐位校验 `seq == i+1`**，然后**按同一顺序派生**；**禁止排序**（021 更正：020 曾写"按 ledger_seq 排序"，与本条冲突） |
 | 5 | `at_us` 保留为仿真时间，不再承担排序职责 |
 | 6 | `event_id` 只作唯一标识，**不要求有序** |
 | 7 | 重建必须检查：**重复序号 / 缺失序号 / 乱序**，任一违反 → `anomalies` + 整体判 **FAIL** |
@@ -595,11 +595,13 @@ def rebuild(events_in_append_order):
 
 **关键约束**：重建**不得**自行重排出与原始追加顺序不同的业务结果。用 `ledger_seq` 定序即可保证这一点——因为 `ledger_seq` 就是追加顺序本身。
 
-#### 8.4.3 五组顺序案例（含 `result_index`、各日志、数量、判定）
+#### 8.4.3 六组顺序案例（含 `result_index`、各日志、数量、判定）
+
+> **凡标"局部展示"的案例（O1–O5）只截取了相关事件**，真实测试必须提供**完整事件序列**（含前置的 RESERVE 等），否则 `ledger_seq` 从 2 起会直接撞 C14 而 PASS 可能被误读为"逻辑对"。**不允许用截取片段绕过 C14。**
 
 设初始 `P_n=80, reserved=0, consumed=0`；预留 `S` 已存在 `r=5`（`ledger_seq=1` 的 RESERVE 之外，本组只列后续事件）。
 
-**案例 O1：同一 `at_us`，CONTEXT_REJECTED → APPLIED**
+**案例 O1（局部展示）：同一 `at_us`，CONTEXT_REJECTED → APPLIED**
 
 | 原始追加 | seq | at_us | 事件 | class |
 |---|---|---|---|---|
@@ -616,7 +618,7 @@ def rebuild(events_in_append_order):
 
 若错误地按 `(at_us, event_id)` 且 `ev-11 < ev-10`（字典序），顺序会颠倒 → 先 APPLIED 后 CONTEXT → 仍 PASS 但日志语义错。**用 seq 就没有这个问题。**
 
-**案例 O2：同一 `at_us`，APPLIED → 重复请求**
+**案例 O2（局部展示）：同一 `at_us`，APPLIED → 重复请求**
 
 | 原始追加 | seq | at_us | 事件 |
 |---|---|---|---|
@@ -630,7 +632,7 @@ def rebuild(events_in_append_order):
 | 数量 | `consumed = 2` |
 | 判定 | **PASS** |
 
-**案例 O3：同一 `at_us`，APPLIED → ID_CONFLICT**
+**案例 O3（局部展示）：同一 `at_us`，APPLIED → ID_CONFLICT**
 
 | 原始追加 | seq | at_us | 事件 |
 |---|---|---|---|
