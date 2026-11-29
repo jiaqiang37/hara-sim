@@ -655,14 +655,36 @@ def test_023_checkers() -> None:
     import copy
 
     # C4：转出量超过父预留总量
-    d = fold([
+    # 028 起 fold 拒绝超额转移，该状态不可达；改为"拒 + 注入"双证
+    d_bad = fold([
         ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
         ev(2, KIND_TRANSFER, op="T", rid="res-1", qty=10, target="B", tgt_rid="res-2",
            origin="R", tgt_origin="T", parent="res-1"),
     ], CAP)
-    res = {i: ok for i, ok, _ in check_all(d)}
-    check("16.1 C4 抓转出超量", res["C4"] is False, "C4=False", str(res["C4"]))
-    check("16.2 C3d 同时抓负桶", res["C3d"] is False, "C3d=False", str(res["C3d"]))
+    ann_t = [a for a in d_bad.anomalies if a[0] == "transfer_insufficient"]
+    check("16.1a 028：超额转移被 fold 拒绝", bool(ann_t) and "T" not in d_bad.result_index,
+          "transfer_insufficient 且 T 无结果",
+          f"ann={ann_t[:1]} keys={sorted(d_bad.result_index)}")
+    check("16.1b 拒绝时未创建 target", "res-2" not in d_bad.reservations,
+          "无 res-2", str(sorted(d_bad.reservations)))
+
+    d_ok = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_TRANSFER, op="T", rid="res-1", qty=2, target="B", tgt_rid="res-2",
+           origin="R", tgt_origin="T", parent="res-1"),
+    ], CAP)
+    res_ok = {i: ok for i, ok, _ in check_all(d_ok)}
+    check("16.1c 合法转移 C4 不误报", res_ok["C4"] is True, "C4=True", str(res_ok["C4"]))
+
+    d_inj = copy.deepcopy(d_ok)
+    d_inj.reservations["res-2"].qty = 99
+    res_inj = {i: ok for i, ok, _ in check_all(d_inj)}
+    check("16.1d 注入目标数量不符 → C9 报红（C4 只看事件侧数量）", res_inj["C9"] is False, "C9=False", str(res_inj["C9"]))
+
+    d_inj2 = copy.deepcopy(d_ok)
+    d_inj2.reservations["res-1"].transferred_out_total = -1
+    res_inj2 = {i: ok for i, ok, _ in check_all(d_inj2)}
+    check("16.2 注入负桶 → C3d 报红", res_inj2["C3d"] is False, "C3d=False", str(res_inj2["C3d"]))
 
     # C5c：目标 created_gen 与 TRANSFER.gen 不符
     d2 = fold([
@@ -886,7 +908,8 @@ def _state_of(d) -> tuple:
         {k: v.buckets for k, v in d.reservations.items()},
         {k: dict(v) for k, v in d.pool.items()},
         {k: (v["reservation_id"], v["qty"], v["reconciled"]) for k, v in d.batches.items()},
-        {k: len(v) for k, v in d.events_by_res.items()},
+        {k: [ev.item_id if hasattr(ev, "item_id") else ev.event_id for ev in v]
+         for k, v in d.events_by_res.items()},
         dict(d.result_index),
     )
 
@@ -954,19 +977,31 @@ def test_026_attribution_fold() -> None:
 # ---------------------------------------------------------------- 22 池级负值（026 P0-2）
 def test_026_pool_negative() -> None:
     # 释放超过 reserved：reserved 变负，但 available+reserved+consumed+unknown 仍等于 capacity
-    d = fold([
+    # 028 起 fold 拒绝超额释放（该状态不可达）；改为"拒 + 注入"双证
+    d_ok = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", aid="A",
+           resource="cpu", pool="normal"),
+    ], CAP)
+    d_bad = fold([
         ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", aid="A",
            resource="cpu", pool="normal"),
         ev(2, KIND_RELEASE, op="L", rid="res-1", qty=10, from_bucket="reserved", origin="R",
            aid="A", resource="cpu", pool="normal"),
     ], CAP)
+    ann_r = [a for a in d_bad.anomalies if a[0] == "release_over_bucket"]
+    check("22.0 028：超额释放被 fold 拒绝", bool(ann_r) and "L" not in d_bad.result_index,
+          "release_over_bucket 且 L 无结果",
+          f"ann={ann_r[:1]} keys={sorted(d_bad.result_index)}")
+
+    import copy as _cp2
+    d = _cp2.deepcopy(d_ok)
     p = d.pool[("cpu", "normal")]
+    p["reserved"] = -5                 # 85 + (-5) + 0 + 0 == 80，总量仍守恒
+    p["available"] = 85
     chk = {i: ok for i, ok, _ in check_all(d)}
-    check("22.1 构造出 reserved 为负", p["reserved"] < 0, "reserved<0", str(p["reserved"]))
-    check("22.2 C1a 抓不到（reserved+consumed+unknown 未超容量）", chk["C1a"] is True,
-          "C1a=True", str(chk["C1a"]))
-    check("22.3 C2 抓不到（available 仍 ≥0，语义仅限 available）", chk["C2"] is True,
-          "C2=True", str(chk["C2"]))
+    check("22.1 构造出 reserved 为负（总量仍守恒）", p["reserved"] < 0, "reserved<0", str(p["reserved"]))
+    check("22.2 C1a 抓不到", chk["C1a"] is True, "C1a=True", str(chk["C1a"]))
+    check("22.3 C2 抓不到（语义仅限 available）", chk["C2"] is True, "C2=True", str(chk["C2"]))
     check("22.4 C3a 抓不到（总量守恒成立）", chk["C3a"] is True, "C3a=True", str(chk["C3a"]))
     check("22.5 C2b 必须抓到池级负值", chk["C2b"] is False, "C2b=False", str(chk["C2b"]))
 
@@ -1142,6 +1177,118 @@ def test_027_reconcile_guards() -> None:
     check("24.15 实时接口同样拒绝 qty 不符", live.get("ok") is False, "拒绝", str(live))
 
 
+# ---------------------------------------------------------------- 25 三类操作的失败路径副作用（028）
+def _ev_chain():
+    """RESERVE 5（res-1），用于 RELEASE / TRANSFER / MARK_UNKNOWN 的基线。"""
+    return [ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", aid="A",
+               resource="cpu", pool="normal")]
+
+
+def _case028(name: str, bad, extra_base=None) -> None:
+    base = _ev_chain() + (extra_base or [])
+    baseline = _state_of(fold(base, CAP))
+    d = fold(base + [bad], CAP)
+    ann = [a for a in d.anomalies if a[0] not in ("duplicate_replay",)]
+    check(f"{name}: 有 anomaly", bool(ann), "有 anomaly", str(ann[:1]))
+    check(f"{name}: 不入 result_index", bad.operation_id not in d.result_index,
+          "无该 op", str(sorted(d.result_index)))
+    check(f"{name}: 入 not_applied",
+          (bad.operation_id, bad.event_id) in d.not_applied, "已记录", str(d.not_applied))
+    check(f"{name}: 全状态快照（含溯源内容）不变", _state_of(d) == baseline,
+          "与'不含该事件'完全相同",
+          "相同" if _state_of(d) == baseline else "有差异")
+
+
+def test_028_failure_side_effects() -> None:
+    # ---- RELEASE ----
+    _case028("25.1 RELEASE 非法 from_bucket",
+             ev(2, KIND_RELEASE, op="L1", rid="res-1", qty=1, from_bucket="unknown",
+                origin="R", aid="A", resource="cpu", pool="normal"))
+    _case028("25.2 RELEASE 超过 bucket 余额",
+             ev(2, KIND_RELEASE, op="L2", rid="res-1", qty=9, from_bucket="reserved",
+                origin="R", aid="A", resource="cpu", pool="normal"))
+    _case028("25.3 RELEASE 数量为 0",
+             ev(2, KIND_RELEASE, op="L3", rid="res-1", qty=0, from_bucket="reserved",
+                origin="R", aid="A", resource="cpu", pool="normal"))
+
+    # ---- TRANSFER ----
+    _case028("25.4 TRANSFER target ID 已存在",
+             ev(2, KIND_TRANSFER, op="T1", rid="res-1", qty=1, target="B", tgt_rid="res-1",
+                origin="R", tgt_origin="T1", parent="res-1", aid="A",
+                resource="cpu", pool="normal"))
+    _case028("25.5 TRANSFER 源余额不足",
+             ev(2, KIND_TRANSFER, op="T2", rid="res-1", qty=6, target="B", tgt_rid="res-2",
+                origin="R", tgt_origin="T2", parent="res-1", aid="A",
+                resource="cpu", pool="normal"))
+    _case028("25.6 TRANSFER target aid 为空",
+             ev(2, KIND_TRANSFER, op="T3", rid="res-1", qty=1, target=None, tgt_rid="res-2",
+                origin="R", tgt_origin="T3", parent="res-1", aid="A",
+                resource="cpu", pool="normal"))
+    _case028("25.7 TRANSFER target reservation_id 为空",
+             ev(2, KIND_TRANSFER, op="T4", rid="res-1", qty=1, target="B", tgt_rid=None,
+                origin="R", tgt_origin="T4", parent="res-1", aid="A",
+                resource="cpu", pool="normal"))
+
+    # ---- MARK_UNKNOWN ----
+    ub_base = [ev(2, KIND_UNKNOWN, op="U0", rid="res-1", qty=2, source_bucket="reserved",
+                  ubid="ub-1", origin="R", aid="A", resource="cpu", pool="normal")]
+    _case028("25.8 MARK_UNKNOWN 批次 ID 重复",
+             ev(3, KIND_UNKNOWN, op="U1", rid="res-1", qty=1, source_bucket="reserved",
+                ubid="ub-1", origin="R", aid="A", resource="cpu", pool="normal"),
+             extra_base=ub_base)
+    _case028("25.9 MARK_UNKNOWN 超过 bucket 余额",
+             ev(2, KIND_UNKNOWN, op="U2", rid="res-1", qty=9, source_bucket="reserved",
+                ubid="ub-9", origin="R", aid="A", resource="cpu", pool="normal"))
+    _case028("25.10 MARK_UNKNOWN 非法 source_bucket",
+             ev(2, KIND_UNKNOWN, op="U3", rid="res-1", qty=1, source_bucket="unknown",
+                ubid="ub-8", origin="R", aid="A", resource="cpu", pool="normal"))
+    _case028("25.11 MARK_UNKNOWN 数量为 0",
+             ev(2, KIND_UNKNOWN, op="U4", rid="res-1", qty=0, source_bucket="reserved",
+                ubid="ub-7", origin="R", aid="A", resource="cpu", pool="normal"))
+
+    # ---- 正控制：合法操作语义未变 ----
+    d_rel = fold(_ev_chain() + [ev(2, KIND_RELEASE, op="L9", rid="res-1", qty=2,
+                                   from_bucket="reserved", origin="R", aid="A",
+                                   resource="cpu", pool="normal")], CAP)
+    check("25.12 RELEASE 正控制", d_rel.reservations["res-1"].buckets == (3, 0, 0, 0, 2, 0),
+          "(3,0,0,0,2,0)", str(d_rel.reservations["res-1"].buckets))
+
+    d_tr = fold(_ev_chain() + [ev(2, KIND_TRANSFER, op="T9", rid="res-1", qty=3, target="B",
+                                  tgt_rid="res-2", origin="R", tgt_origin="T9",
+                                  parent="res-1", aid="A", resource="cpu", pool="normal")], CAP)
+    check("25.13 TRANSFER 正控制",
+          d_tr.reservations["res-1"].buckets == (2, 0, 0, 0, 0, 3)
+          and d_tr.reservations["res-2"].buckets == (3, 0, 0, 0, 0, 0),
+          "源(2,0,0,0,0,3) 目标(3,0,0,0,0,0)",
+          f"源{d_tr.reservations['res-1'].buckets} 目标{d_tr.reservations['res-2'].buckets}")
+
+    d_un = fold(_ev_chain() + [ev(2, KIND_UNKNOWN, op="U9", rid="res-1", qty=2,
+                                  source_bucket="reserved", ubid="ub-9", origin="R", aid="A",
+                                  resource="cpu", pool="normal")], CAP)
+    check("25.14 MARK_UNKNOWN 正控制",
+          d_un.reservations["res-1"].buckets == (3, 0, 0, 2, 0, 0)
+          and d_un.batches["ub-9"]["reconciled"] == 0,
+          "六桶(3,0,0,2,0,0) 且批次已建",
+          f"{d_un.reservations['res-1'].buckets} batches={list(d_un.batches)}")
+
+    # ---- 正控制后检查器全部通过 ----
+    for tag, dd in (("RELEASE", d_rel), ("TRANSFER", d_tr), ("MARK_UNKNOWN", d_un)):
+        chk = {i: ok for i, ok, _ in check_all(dd)}
+        check(f"25.15 {tag} 正控制后检查器全通过", all(chk.values()), "全 ok",
+              str([i for i, o in chk.items() if not o]))
+
+    # ---- 实时 API 与 fold 的失败语义一致 ----
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="R")
+    rid = r["reservation_id"]
+    live_rel = l.release(aid="A", resource="cpu", pool="normal", reservation_id=rid, qty=9,
+                         from_bucket="reserved", gen=0, operation_id="L")
+    check("25.16 实时 RELEASE 超额同样被拒", live_rel.get("ok") is False, "拒绝", str(live_rel))
+    live_tr = l.transfer(aid="A", target="B", resource="cpu", pool="normal",
+                         reservation_id=rid, qty=9, gen=0, operation_id="T")
+    check("25.17 实时 TRANSFER 超额同样被拒", live_tr.get("ok") is False, "拒绝", str(live_tr))
+
+
 def main() -> int:
     print("=" * 70)
     print("Resource Ledger 独立测试（第一阶段：消耗型 cpu/bus）")
@@ -1153,7 +1300,8 @@ def main() -> int:
                test_023_context_idempotency, test_023_creation_ids, test_023_checkers,
                test_025_no_false_applied, test_025_origin_strict, test_025_reject_gen,
                test_025_c6_all_classes, test_026_attribution_fold, test_026_pool_negative,
-               test_026_live_rebuild_attribution, test_027_reconcile_guards):
+               test_026_live_rebuild_attribution, test_027_reconcile_guards,
+               test_028_failure_side_effects):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print("\n" + "=" * 70)

@@ -252,6 +252,57 @@ def fold(events: list[Event], cap: dict[tuple[str, str], int]) -> Derived:
     return d
 
 
+def _op_precheck(d: Derived, e: Event, r: Reservation) -> tuple | None:
+    """028：RELEASE / TRANSFER / MARK_UNKNOWN / RECONCILE 的通用前置校验。
+
+    返回 None 表示通过；返回 anomaly 元组表示失败（调用方 return False）。
+    所有校验必须发生在**任何写入之前**（含 events_by_res）。
+    """
+    if e.kind == KIND_RELEASE:
+        if e.from_bucket not in ("reserved", "occupied"):
+            return ("illegal_from_bucket", e.event_id, e.from_bucket)
+        q = e.qty if e.qty is not None else 0
+        if q <= 0:
+            return ("release_invalid_qty", e.event_id, q)
+        bucket = r.reserved_remaining if e.from_bucket == "reserved" else r.occupied_remaining
+        if q > bucket:
+            return ("release_over_bucket", e.event_id, q, e.from_bucket, bucket)
+        return None
+
+    if e.kind == KIND_TRANSFER:
+        tgt_id = e.target_reservation_id or ""
+        if not tgt_id or tgt_id == "?":
+            return ("transfer_invalid_target", e.event_id, tgt_id)
+        if not e.target:
+            return ("transfer_invalid_target", e.event_id, "empty_aid")
+        if tgt_id in d.reservations:
+            return ("duplicate_creation_id", tgt_id)
+        q = e.qty if e.qty is not None else 0
+        if q <= 0:
+            return ("transfer_invalid_qty", e.event_id, q)
+        if q > r.reserved_remaining:
+            return ("transfer_insufficient", e.event_id, q, r.reserved_remaining)
+        return None
+
+    if e.kind == KIND_UNKNOWN:
+        ubid = e.unknown_batch_id or ""
+        if not ubid or ubid == "?":
+            return ("unknown_invalid_batch_id", e.event_id, ubid)
+        if ubid in d.batches:
+            return ("duplicate_unknown_batch_id", ubid)
+        if e.source_bucket not in ("reserved", "occupied"):
+            return ("illegal_source_bucket", e.event_id, e.source_bucket)
+        q = e.qty if e.qty is not None else 0
+        if q <= 0:
+            return ("unknown_invalid_qty", e.event_id, q)
+        bucket = r.reserved_remaining if e.source_bucket == "reserved" else r.occupied_remaining
+        if q > bucket:
+            return ("unknown_over_bucket", e.event_id, q, e.source_bucket, bucket)
+        return None
+
+    return _reconcile_precheck(d, e, r)
+
+
 def _reconcile_precheck(d: Derived, e: Event, r: Reservation) -> tuple | None:
     """027：与 Ledger.reconcile() 对等的校验；通过返回 None，失败返回 anomaly 元组。"""
     ubid = e.unknown_batch_id or "?"
@@ -313,8 +364,8 @@ def _apply(d: Derived, e: Event) -> bool:
         return False
 
     # 027：RECONCILE 的全部校验必须在**任何写入之前**（含 events_by_res 溯源）
-    if e.kind == KIND_RECONCILE:
-        bad = _reconcile_precheck(d, e, r)
+    if e.kind in (KIND_RECONCILE, KIND_RELEASE, KIND_TRANSFER, KIND_UNKNOWN):
+        bad = _op_precheck(d, e, r)
         if bad is not None:
             d.anomalies.append(bad)
             return False
@@ -330,24 +381,19 @@ def _apply(d: Derived, e: Event) -> bool:
         p["consumed"] += q
 
     elif e.kind == KIND_RELEASE:
+        # 028：校验已前移（_op_precheck），此处只应用
         if e.from_bucket == "reserved":
             r.reserved_remaining -= q
             r.released_total += q
             p["reserved"] -= q
             p["available"] += q
-        elif e.from_bucket == "occupied":
+        else:                                  # occupied
             r.occupied_remaining -= q
             r.released_total += q
             p["available"] += q
-        else:
-            d.anomalies.append(("illegal_from_bucket", e.event_id, e.from_bucket))
-            return False
 
     elif e.kind == KIND_TRANSFER:
         tgt_id = e.target_reservation_id or "?"
-        if tgt_id in d.reservations:
-            d.anomalies.append(("duplicate_creation_id", tgt_id))
-            return False
         r.reserved_remaining -= q
         r.transferred_out_total += q
         p["reserved"] -= q
@@ -363,9 +409,6 @@ def _apply(d: Derived, e: Event) -> bool:
 
     elif e.kind == KIND_UNKNOWN:
         ubid = e.unknown_batch_id or "?"
-        if ubid in d.batches:
-            d.anomalies.append(("duplicate_unknown_batch_id", ubid))
-            return False
         src = e.source_bucket or "reserved"
         if src == "reserved":
             r.reserved_remaining -= q
