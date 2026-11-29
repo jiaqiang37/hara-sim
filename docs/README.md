@@ -45,7 +45,8 @@ docs/
 | **023** | [`packages/023-20261129.md`](packages/023-20261129.md) | **双审计问题合并修复**（3 份合一，1276 行）—— 代际实时校验、归属、负桶、CONTEXT 幂等、101 条测试 |
 | **024** | [`specs/version-consistency-024.md`](specs/version-consistency-024.md) | 版本一致性核验（只读取证，非交付包） |
 | **025** | [`packages/025-20261129.md`](packages/025-20261129.md) | **重建结果与审计完整性修复**—— 虚假 APPLIED、C4 精确继承、拒绝保留原始 gen、C6 三类、122 条测试 |
-| **026** | [`specs/protocol-revision-026.md`](specs/protocol-revision-026.md) | **重建路径归属校验 + 池级负值检查 C2b** —— 173 条测试。**当前最新** |
+| **026** | [`specs/protocol-revision-026.md`](specs/protocol-revision-026.md) | **重建路径归属校验 + 池级负值检查 C2b** —— 173 条测试 |
+| **027** | [specs/protocol-revision-027.md](specs/protocol-revision-027.md) | **RECONCILE 重建路径守卫** —— _reconcile_precheck 前置于写入、215 条测试。**当前最新** |
 
 ## 规格与审计（单份）
 
@@ -74,6 +75,7 @@ docs/
 | [version-consistency-024.md](specs/version-consistency-024.md) | **023 版本一致性核验**：commit/父/分支/status/变更清单/raw 取证/逐项行号 |
 | [protocol-revision-025.md](specs/protocol-revision-025.md) | **025 协议修订记录**：虚假 APPLIED / C4 精确继承 / 拒绝原始 gen / C6 三类 / 断言修正 |
 | [ledger-test-report-025.md](specs/ledger-test-report-025.md) | **测试报告（025）**：122 条明细、新增 21 条、回归 50 条 |
+| [ledger-test-report-027.md](specs/ledger-test-report-027.md) | **测试报告（027）**：215 条、RECONCILE 组 39 条、回归 50 条 |
 | [ledger-audit-external-20261129.md](specs/ledger-audit-external-20261129.md) | **外部独立审计原文**（Claude Opus 5.5，审计对象 commit `71b6d11`）：3 个 P0 + 5 个 P1 + 4 个 P2，**缺陷尚未修复** |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |

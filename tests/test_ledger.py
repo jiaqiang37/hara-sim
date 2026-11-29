@@ -372,7 +372,17 @@ def test_checkers() -> None:
         ev(4, KIND_RECONCILE, op="C2", rid="res-1", ubid="ub-1", uq=3, cq=1, origin="R"),
     ], CAP)
     res10 = {i: ok for i, ok, _ in check_all(d10)}
-    check("8.9 负控制 C10 报红（同批次重复对账）", res10["C10"] is False, "C10=False", f"C10={res10['C10']}")
+    # 027 起 fold 会拒绝第二次对账，该非法状态不再可达；改为注入验证 C10 仍然有效
+    check("8.9a 027：第二次对账被 fold 拒绝，reconciled 停在 1",
+          d10.batches["ub-1"]["reconciled"] == 1 and "C2" not in d10.result_index,
+          "reconciled=1 且 C2 无结果",
+          f"reconciled={d10.batches['ub-1']['reconciled']} keys={sorted(d10.result_index)}")
+    check("8.9b 027：该路径下 C10 保持 PASS", res10["C10"] is True, "C10=True", str(res10["C10"]))
+    d10b = copy.deepcopy(d10)
+    d10b.batches["ub-1"]["reconciled"] = 2
+    res10b = {i: ok for i, ok, _ in check_all(d10b)}
+    check("8.9c 注入 reconciled=2 → C10 报红", res10b["C10"] is False, "C10=False",
+          str(res10b["C10"]))
 
     # C12：非法释放来源
     d12 = fold([
@@ -673,7 +683,15 @@ def test_023_checkers() -> None:
         ev(4, KIND_RECONCILE, op="C2", rid="res-1", ubid="ub-1", uq=3, cq=1, origin="R"),
     ], CAP)
     res3 = {i: ok for i, ok, _ in check_all(d3)}
-    check("16.4 C10 抓两次对账", res3["C10"] is False, "C10=False", str(res3["C10"]))
+    check("16.4a 027：第二次对账被 fold 拒绝",
+          d3.batches["ub-1"]["reconciled"] == 1 and "C2" not in d3.result_index,
+          "reconciled=1 且 C2 无结果",
+          f"reconciled={d3.batches['ub-1']['reconciled']} keys={sorted(d3.result_index)}")
+    d3b = copy.deepcopy(d3)
+    d3b.batches["ub-1"]["reconciled"] = 2
+    res3b = {i: ok for i, ok, _ in check_all(d3b)}
+    check("16.4b 注入 reconciled=2 → C10 报红", res3b["C10"] is False, "C10=False",
+          str(res3b["C10"]))
 
     # C10 正常：一次对账不报
     d4 = fold([
@@ -1001,6 +1019,129 @@ def test_026_live_rebuild_attribution() -> None:
     check("23.4 实时与重建状态一致", same, "完全一致", "一致" if same else "有差异")
 
 
+# ---------------------------------------------------------------- 24 RECONCILE 重建路径校验（027）
+def _rec_base():
+    """RESERVE 5 → MARK_UNKNOWN 3（ub-1）。"""
+    return [
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", aid="A",
+           resource="cpu", pool="normal"),
+        ev(2, KIND_UNKNOWN, op="U", rid="res-1", qty=3, source_bucket="reserved",
+           ubid="ub-1", origin="R", aid="A", resource="cpu", pool="normal"),
+    ]
+
+
+def _rec_case(name: str, rec_ev) -> None:
+    base = _rec_base()
+    baseline = _state_of(fold(base, CAP))
+    d = fold(base + [rec_ev], CAP)
+    ann = [a for a in d.anomalies if a[0].startswith("reconcile_")]
+    check(f"{name}: 记 reconcile_* anomaly", bool(ann), "有 anomaly", str(ann[:1]))
+    check(f"{name}: 不入 result_index", rec_ev.operation_id not in d.result_index,
+          "无该 op", str(sorted(d.result_index)))
+    check(f"{name}: 入 not_applied",
+          (rec_ev.operation_id, rec_ev.event_id) in d.not_applied, "已记录", str(d.not_applied))
+    check(f"{name}: 六桶/池/批次零副作用", _state_of(d) == baseline,
+          "与'不含该事件'完全相同",
+          "相同" if _state_of(d) == baseline else "有差异")
+
+
+def test_027_reconcile_guards() -> None:
+    base = _rec_base()
+
+    cases = [
+        ("24.1 batch 不存在",
+         ev(3, KIND_RECONCILE, op="X1", rid="res-1", ubid="ub-999", uq=3, cq=1,
+            origin="R", aid="A", resource="cpu", pool="normal")),
+        ("24.3 unknown_qty 小于批次",
+         ev(3, KIND_RECONCILE, op="X3", rid="res-1", ubid="ub-1", uq=2, cq=1,
+            origin="R", aid="A", resource="cpu", pool="normal")),
+        ("24.4 unknown_qty 大于批次",
+         ev(3, KIND_RECONCILE, op="X4", rid="res-1", ubid="ub-1", uq=4, cq=1,
+            origin="R", aid="A", resource="cpu", pool="normal")),
+        ("24.5 unknown_qty = 0",
+         ev(3, KIND_RECONCILE, op="X5", rid="res-1", ubid="ub-1", uq=0, cq=0,
+            origin="R", aid="A", resource="cpu", pool="normal")),
+        ("24.6 unknown_qty 为负",
+         ev(3, KIND_RECONCILE, op="X6", rid="res-1", ubid="ub-1", uq=-3, cq=1,
+            origin="R", aid="A", resource="cpu", pool="normal")),
+        ("24.7 confirmed_qty > unknown_qty",
+         ev(3, KIND_RECONCILE, op="X7", rid="res-1", ubid="ub-1", uq=3, cq=4,
+            origin="R", aid="A", resource="cpu", pool="normal")),
+        ("24.8 confirmed_qty 为负",
+         ev(3, KIND_RECONCILE, op="X8", rid="res-1", ubid="ub-1", uq=3, cq=-1,
+            origin="R", aid="A", resource="cpu", pool="normal")),
+    ]
+    for name, bad in cases:
+        _rec_case(name, bad)
+
+    # 24.2 batch 属于别的预留：需要 res-2 真实存在
+    base2 = base + [ev(3, KIND_RESERVE, op="R2", rid="res-2", qty=5, origin="R2", aid="A",
+                       resource="cpu", pool="normal")]
+    d_f = fold(base2 + [ev(4, KIND_RECONCILE, op="X2", rid="res-2", ubid="ub-1", uq=3, cq=1,
+                           origin="R2", aid="A", resource="cpu", pool="normal")], CAP)
+    ann_f = [a for a in d_f.anomalies if a[0] == "reconcile_batch_foreign"]
+    check("24.2 batch 属于别的预留 → 拒绝", bool(ann_f) and "X2" not in d_f.result_index,
+          "reconcile_batch_foreign 且 X2 无结果",
+          f"ann={ann_f[:1]} keys={sorted(d_f.result_index)}")
+
+    d_dup = fold(base + [
+        ev(3, KIND_RECONCILE, op="X0", rid="res-1", ubid="ub-1", uq=3, cq=2,
+           origin="R", aid="A", resource="cpu", pool="normal"),
+        ev(4, KIND_RECONCILE, op="X9", rid="res-1", ubid="ub-1", uq=3, cq=1,
+           origin="R", aid="A", resource="cpu", pool="normal"),
+    ], CAP)
+    ann9 = [a for a in d_dup.anomalies if a[0] == "reconcile_duplicate"]
+    check("24.9 重复对账被拒", bool(ann9) and "X9" not in d_dup.result_index,
+          "reconcile_duplicate 且 X9 无结果",
+          f"ann={ann9[:1]} keys={sorted(d_dup.result_index)}")
+    check("24.9b 批次只被对账一次", d_dup.batches["ub-1"]["reconciled"] == 1, "1",
+          str(d_dup.batches["ub-1"]["reconciled"]))
+
+    import copy as _c
+    from hara_sim.ledger import _apply as apply_ev
+
+    ok_log = base + [ev(3, KIND_RECONCILE, op="X0", rid="res-1", ubid="ub-1", uq=3, cq=2,
+                        origin="R", aid="A", resource="cpu", pool="normal")]
+    d_ok = fold(ok_log, CAP)
+
+    d_r = _c.deepcopy(fold(base, CAP))
+    d_r.reservations["res-1"].unknown_remaining = 0
+    before = _state_of(d_r)
+    ok = apply_ev(d_r, ev(9, KIND_RECONCILE, op="X10", rid="res-1", ubid="ub-1", uq=3, cq=1,
+                          origin="R", aid="A", resource="cpu", pool="normal"))
+    check("24.10 预留 unknown 不足 → 拒绝", ok is False, "False", str(ok))
+    check("24.10b 拒绝时零副作用", _state_of(d_r) == before, "状态不变",
+          "不变" if _state_of(d_r) == before else "有变化")
+
+    d_p = _c.deepcopy(fold(base, CAP))
+    d_p.pool[("cpu", "normal")]["unknown"] = 0
+    before2 = _state_of(d_p)
+    ok2 = apply_ev(d_p, ev(9, KIND_RECONCILE, op="X11", rid="res-1", ubid="ub-1", uq=3, cq=1,
+                           origin="R", aid="A", resource="cpu", pool="normal"))
+    check("24.11 池 unknown 不足 → 拒绝", ok2 is False, "False", str(ok2))
+    check("24.11b 拒绝时零副作用", _state_of(d_p) == before2, "状态不变",
+          "不变" if _state_of(d_p) == before2 else "有变化")
+
+    b = d_ok.reservations["res-1"].buckets
+    check("24.12 合法对账生效", "X0" in d_ok.result_index and b == (2, 0, 2, 0, 1, 0),
+          "APPLIED 且 (2,0,2,0,1,0)", str(b))
+    check("24.13 批次标记为已对账", d_ok.batches["ub-1"]["reconciled"] == 1, "1",
+          str(d_ok.batches["ub-1"]["reconciled"]))
+    chk = {i: ok for i, ok, _ in check_all(d_ok)}
+    check("24.14 合法对账后检查器全通过", all(chk.values()), "全 ok",
+          str([i for i, okk in chk.items() if not okk]))
+
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="R")
+    u = l.mark_unknown(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+                       qty=3, source_bucket="reserved", gen=0, operation_id="U")
+    live = l.reconcile(aid="A", resource="cpu", pool="normal",
+                       reservation_id=r["reservation_id"],
+                       unknown_batch_id=u["unknown_batch_id"], unknown_qty=2,
+                       confirmed_qty=1, gen=0, operation_id="X")
+    check("24.15 实时接口同样拒绝 qty 不符", live.get("ok") is False, "拒绝", str(live))
+
+
 def main() -> int:
     print("=" * 70)
     print("Resource Ledger 独立测试（第一阶段：消耗型 cpu/bus）")
@@ -1012,7 +1153,7 @@ def main() -> int:
                test_023_context_idempotency, test_023_creation_ids, test_023_checkers,
                test_025_no_false_applied, test_025_origin_strict, test_025_reject_gen,
                test_025_c6_all_classes, test_026_attribution_fold, test_026_pool_negative,
-               test_026_live_rebuild_attribution):
+               test_026_live_rebuild_attribution, test_027_reconcile_guards):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print("\n" + "=" * 70)

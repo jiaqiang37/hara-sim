@@ -252,6 +252,32 @@ def fold(events: list[Event], cap: dict[tuple[str, str], int]) -> Derived:
     return d
 
 
+def _reconcile_precheck(d: Derived, e: Event, r: Reservation) -> tuple | None:
+    """027：与 Ledger.reconcile() 对等的校验；通过返回 None，失败返回 anomaly 元组。"""
+    ubid = e.unknown_batch_id or "?"
+    b = d.batches.get(ubid)
+    uq = e.unknown_qty if e.unknown_qty is not None else 0
+    cq = e.confirmed_qty if e.confirmed_qty is not None else 0
+    if b is None:
+        return ("reconcile_batch_missing", e.event_id, ubid)
+    if b["reservation_id"] != e.reservation_id:
+        return ("reconcile_batch_foreign", e.event_id, ubid, b["reservation_id"],
+                e.reservation_id)
+    if b["reconciled"] >= 1:
+        return ("reconcile_duplicate", e.event_id, ubid, b["reconciled"])
+    if uq <= 0:
+        return ("reconcile_invalid_qty", e.event_id, uq)
+    if uq != b["qty"]:
+        return ("reconcile_qty_mismatch", e.event_id, uq, b["qty"])
+    if not (0 <= cq <= uq):
+        return ("reconcile_invalid_confirm", e.event_id, cq, uq)
+    p = d.pool[(r.resource, r.pool)]
+    if r.unknown_remaining < uq or p["unknown"] < uq:
+        return ("reconcile_unknown_insufficient", e.event_id,
+                r.unknown_remaining, p["unknown"], uq)
+    return None
+
+
 def _apply(d: Derived, e: Event) -> bool:
     """available 一律**累加**维护（023），不再事后重算。"""
     if e.kind == KIND_RESERVE:
@@ -285,6 +311,13 @@ def _apply(d: Derived, e: Event) -> bool:
             ("pool", e.pool, r.pool),
         ))
         return False
+
+    # 027：RECONCILE 的全部校验必须在**任何写入之前**（含 events_by_res 溯源）
+    if e.kind == KIND_RECONCILE:
+        bad = _reconcile_precheck(d, e, r)
+        if bad is not None:
+            d.anomalies.append(bad)
+            return False
 
     d.events_by_res.setdefault(rid, []).append(e)
     p = d.pool[(r.resource, r.pool)]           # 用预留自身的 resource/pool
@@ -345,8 +378,10 @@ def _apply(d: Derived, e: Event) -> bool:
                            "aid": e.aid, "resource": e.resource, "pool": e.pool}
 
     elif e.kind == KIND_RECONCILE:
-        uq = e.unknown_qty or 0
-        cq = e.confirmed_qty or 0
+        # 已通过 _reconcile_precheck，此处只做应用
+        uq = e.unknown_qty if e.unknown_qty is not None else 0
+        cq = e.confirmed_qty if e.confirmed_qty is not None else 0
+        b = d.batches[e.unknown_batch_id or "?"]
         rq = uq - cq
         r.unknown_remaining -= uq
         r.consumed_total += cq
@@ -354,9 +389,7 @@ def _apply(d: Derived, e: Event) -> bool:
         p["unknown"] -= uq
         p["consumed"] += cq
         p["available"] += rq
-        b = d.batches.get(e.unknown_batch_id or "?")
-        if b is not None:
-            b["reconciled"] += 1
+        b["reconciled"] += 1
 
     else:
         d.anomalies.append(("unknown_kind", e.event_id, e.kind))
