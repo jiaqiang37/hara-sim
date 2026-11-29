@@ -138,19 +138,67 @@ class Event:
 | TRANSFER（源侧记录） | 源的 `origin_request_id` | `None` |
 | TRANSFER（目标预留创建） | = 本 TRANSFER 的 `operation_id`（**新根**） | **= 源 `reservation_id`** |
 
+**018 关键补充：预留有两种合法创建来源**
+
+| 创建来源 | 创建记录 | 识别字段 | `origin_request_id` |
+|---|---|---|---|
+| **普通 RESERVE** | `kind=RESERVE` 事件本身 | `reservation_id` | = 该 RESERVE 的 `operation_id` |
+| **TRANSFER 目标侧** | `kind=TRANSFER` 事件本身（同一条事件承载四个效应） | `target_reservation_id` | = 该 TRANSFER 的 `operation_id` |
+
+**不伪造 RESERVE**：TRANSFER 的目标预留**不得**再补一条 `RESERVE` 事件——那会二次改变 `available`/`reserved`，破坏守恒。一条 TRANSFER 事件同时记录：
+
+```
+① 源 reserved_remaining −= q
+② 源 transferred_out_total += q
+③ 目标预留创建（target_reservation_id）
+④ 目标 origin_request_id = 本 TRANSFER 的 operation_id
+⑤ 目标 parent_reservation_id = 源 reservation_id
+```
+
+**重建时如何唯一识别目标预留的创建来源**：
+
+```
+creation_record(res) :=
+    RESERVE 事件 where reservation_id == res       若存在（且唯一）
+  | TRANSFER 事件 where target_reservation_id == res 若存在（且唯一）
+  | None                                             → C4 FAIL（无合法创建记录）
+```
+
+**禁止**：同一 `reservation_id` 同时被 RESERVE 与 TRANSFER 声明为创建（视为重复创建 → C4 FAIL）。
+
 **为什么目标要开新根而不是继承**：目标预留在业务上是"另一份额度"，它的持有者、用途、到期都可能不同。用 `parent_reservation_id` 保留来源链，比强行继承更可审计。
 
-### 4.2 C4 的检查规则（017 明确）
+### 4.2 C4 的检查规则（018 重写）
+
+**旧错误（017）**：C4 第一步要求"每个预留必须存在一条 RESERVE，且 `origin_request_id == 该 RESERVE 的 operation_id`"。这与 TRANSFER 直接创建目标预留冲突——目标预留根本没有 RESERVE 事件。
+
+**018 定稿：C4 接受两种合法创建来源，但来源追踪要求不降低。**
 
 ```
-C4(state): 对每个 held 单位（按桶计），必须满足：
-  1. 该预留存在一条 RESERVE，且 origin_request_id == 该 RESERVE 的 operation_id
-  2. 该预留的每条后续事件 origin_request_id 与 RESERVE 一致
-  3. 若该预留由 TRANSFER 创建：必须存在 parent_reservation_id，且父预留存在
-  4. 若父预留已被 `transferred_out_total` 覆盖，则计为合法链（不要求父仍存活）
+C4(state) 对每个存在的预留 res：
+  ① 创建记录唯一
+     record = creation_record(res)            # 见 §4.1
+     record 必须存在，且不得同时存在 RESERVE 与 TRANSFER 两条声明（重复创建 → FAIL）
+  ② 创建类型与 origin 匹配
+     if record.kind == RESERVE:
+         res.origin_request_id == record.operation_id
+     if record.kind == TRANSFER:
+         record.target_reservation_id == res
+         res.origin_request_id == record.operation_id
+         res.parent_reservation_id == record.reservation_id   # 必须指回源
+  ③ 后续事件继承 origin
+     对该 res 的每条 CONSUME / RELEASE / MARK_UNKNOWN / RECONCILE：
+         e.origin_request_id == res.origin_request_id
+  ④ 转移链有效性
+     if record.kind == TRANSFER:
+         父预留 parent = record.reservation_id 必须存在于账本
+         且 record.qty ≤ 父预留当时可转出量（由父的 tout 累计核对）
+  ⑤ 父预留不需要仍活跃
+     父已被 RELEASED / EXHAUSTED / CLOSED_MIXED 不影响 ④ 成立
+     —— 来源链是历史事实，不随活跃性消失
 ```
 
-**负控制**：手工写一条 `CONSUME` 但 `origin_request_id` 指向不存在的 RESERVE → C4 红。
+**负控制**：手工删除一条 RESERVE 但保留其 CONSUME → ① FAIL；手工写 `CONSUME` 的 origin 指向别的预留 → ③ FAIL。
 
 ---
 
@@ -352,7 +400,46 @@ fingerprint = sha256(fp_input.encode("utf-8")).hexdigest()
       LEDGER → 命中 → 返回 {ok, target_reservation_id: "res2"}    ← 不新建
 ```
 
-### 7.5 八组幂等测试
+### 7.5 gen 与 operation_id 的关系（018 新增）
+
+#### 7.5.1 先定语义，再定是否进指纹
+
+`operation_id` 表示**一次业务状态变更的意图**（"我要从 r1 消费 2"）。
+`gen` 表示**这次操作当时的授权上下文**（"我在第 5 代际下提的"）。
+
+意图不随代际改变，上下文会。**因此 `gen` 不进指纹**（与 `at_us`、`event_id` 同类：上下文字段）。
+
+#### 7.5.2 但"拒绝"必须分两类，否则会永久锁死
+
+若把"因代际过期被拒"也写进首次结果索引，那么代际更新后重试会永远返回那条旧拒绝——操作被永久锁死，而它从未在**业务层面**被裁过。
+
+| 类别 | 判据 | 是否进 `result_index` | 重试行为 |
+|---|---|---|---|
+| **业务拒绝** | `insufficient` / `invalid_qty` / `pool_denied` / `over_consume` / `over_release` / `illegal_source` / `no_unknown_to_reconcile` / `id_conflict` | ✅ 进（这是"意图被裁过"的结论） | 返回**同一拒绝** |
+| **上下文拒绝** | `stale_gen` / `gen_expired` / `rate_limited` / `coordinator_unavailable` | ❌ **不进** | 换新 gen 后**正常执行**（意图未被裁） |
+
+#### 7.5.3 四条规则
+
+1. `gen ∉ fingerprint`；
+2. 同 op + 同指纹 + 同 gen：命中所属类别（业务拒绝 → 同拒绝；上下文拒绝 → 可重试）；
+3. 同 op + 同指纹 + **不同 gen**：视为**同一意图的再次尝试**——若此前是上下文拒绝，则正常执行；若此前已 APPLIED，则返回首次成功结果（不重复生效）；
+4. 若业务条件变了（数量、资源、桶、目标…），**必须换新 `operation_id`**，否则 `ID_CONFLICT`。
+
+**同一 operation_id 允许跨代际继续使用的前提**：它**从未产生业务结果**（既没 APPLIED，也没有业务拒绝）。
+
+#### 7.5.4 五组案例
+
+| # | 序列 | 期望 | 说明 |
+|---|---|---|---|
+| G1 | `CONSUME(O1,2)` @gen=5 → **业务拒绝** `insufficient` → 同 op @gen=6 重试 | 返回**同一** `insufficient` | 业务结果已固化 |
+| G2 | `CONSUME(O2,2)` @gen=4 → **上下文拒绝** `stale_gen` → @gen=5 重试 | **正常执行**，consumed 增加 | 意图未被裁 |
+| G3 | `CONSUME(O3,2)` @gen=5 APPLIED → @gen=6 同 op 重试 | 返回首次结果，**不重复扣减** | 幂等优先于代际 |
+| G4 | `CONSUME(O4,2)` @gen=5 → 同 op 但 qty=3 @gen=6 | `ID_CONFLICT` | 参数变了 = 新意图 |
+| G5 | `RESERVE(O5,5)` @gen=5 上下文拒绝 → 换新 op `O6` @gen=5 | 两者独立，互不去重 | 换 op 就换意图 |
+
+### 7.6 幂等测试（I1–I9）
+
+
 
 | # | 序列 | 期望 |
 |---|---|---|
@@ -436,7 +523,7 @@ def rebuild(events):
 | C3a | 消耗型 `avail+r+c+u == capacity` | `77+0+3+0=80` | 删一条 RELEASE | PASS/FAIL |
 | C3b | 占用型 `avail+r+o+u == capacity` | `77+2+0+1+0=80` | 只减 occupied | PASS/FAIL |
 | **C3c** | **`qty == r+o+c+u+rel+tout`** | 示例 G 源 `5=2+0+0+0+0+3` | 016 的旧式（无 tout）→ `5≠2` | PASS/FAIL |
-| **C4** | held 可溯源：`origin_request_id` 一致；TRANSFER 目标需 `parent_reservation_id` 且父存在 | 示例 G 目标有 parent | 手工 CONSUME 指向不存在 RESERVE | PASS/FAIL |
+| **C4** | held 可溯源（018：**两种创建来源**）：① 创建记录唯一（RESERVE 或 TRANSFER 目标侧，不得重复）② 类型与 origin/parent 匹配 ③ 后续事件继承 origin ④ 转移需父预留存在且转出量充足 ⑤ 父可已终结 | 示例 G 目标由 TRANSFER 创建、parent 指回源 | 目标无 `parent_reservation_id`；或同一预留被 RESERVE 与 TRANSFER 同时声明创建 | PASS/FAIL |
 | C5 | `CONSUME.gen ≥ RESERVE.gen` | 同代际 | 旧 gen 消费 | PASS/FAIL |
 | C6 | 同 op 不重复生效、不跨 kind | I1 | 同 op 先 RESERVE 后 CONSUME | PASS/FAIL |
 | C7 | `event_id` 唯一 | 正常 | 复制事件 | PASS/FAIL |
@@ -474,3 +561,4 @@ def rebuild(events):
 | D35 | 占用型终止占用确认（随占用型延后） |
 | D36 | 指纹字段版本化策略（建议加字段即 `v2`） |
 | **D37** | `CLOSED_MIXED` 是否需要进一步拆成"转出+归还"的明细事件（当前只给终态标签） |
+| **D38**（018） | 拒绝分类表是否完备：新增拒绝原因（如 `overflow`、`budget_lock`）应归"业务"还是"上下文" |
