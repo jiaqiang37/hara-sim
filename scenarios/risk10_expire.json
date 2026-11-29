@@ -1,0 +1,15 @@
+{
+  "id": "risk10_expire",
+  "description": "RISK-10 · 租约到期：motion 拿到 15（TTL 2s），到期后必须自动回收，不需要下一次申请来触发",
+  "duration_ms": 3200,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central"] },
+    "runtime": { "enabled": true, "capacity": 100, "safety_reserve": 20 },
+    "requests": [
+      { "at_ms": 200, "agent": "motion", "resource": "cpu", "amount": 25,
+        "purpose": "path_follow", "task_id": "T1" }
+    ]
+  },
+  "faults": [],
+  "negative_control": []
+}

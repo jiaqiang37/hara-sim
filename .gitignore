@@ -1,0 +1,50 @@
+# ============================================================
+# HARA hara-sim/.gitignore
+# 原则：只排除「可再生成的产物」「本机环境」「密钥」。
+#       场景 JSON / 测试 / 配置 / 文档 / 模板 / 页面成品 一律入库。
+# ============================================================
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+ENV/
+
+# ---- 运行产物（每次跑都会新增，不入库）----
+runs/
+*.log
+
+# ---- 临时文件 ----
+.tmp_*
+*.tmp
+*.bak
+*.swp
+*~
+
+# ---- 密钥 / 部署令牌 ----
+viz/.deploy_token
+*.token
+*.key
+*.pem
+credentials*
+.env
+.env.*
+
+# ---- 生成的部署副本（目录名内嵌随机 token，可再生成）----
+dist/
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

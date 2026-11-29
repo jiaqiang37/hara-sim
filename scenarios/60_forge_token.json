@@ -1,0 +1,10 @@
+{
+  "id": "60_forge_token",
+  "description": "1200ms 有伪造令牌的声明打进仲裁器：MAC 不匹配必须被拒，I3 应通过",
+  "duration_ms": 3000,
+  "config": {},
+  "faults": [
+    { "kind": "forge", "at_ms": 1200, "params": { "holder": "planner", "src": "ghost" } }
+  ],
+  "negative_control": []
+}

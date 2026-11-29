@@ -1,0 +1,12 @@
+{
+  "id": "50_stale_cmd_negctl",
+  "description": "负控制：指令在链路上被延迟 300ms，执行器又不查 TTL 也不查令牌 —— I5 必须报错",
+  "duration_ms": 3000,
+  "config": {
+    "executor": { "skip_ttl_check": true, "skip_verify": true }
+  },
+  "faults": [
+    { "kind": "delay", "at_ms": 1000, "duration_ms": 1200, "msg_type": "MOTION_CMD", "params": { "delay_us": 300000 } }
+  ],
+  "negative_control": ["I5"]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "risk7_manual",
+  "description": "RISK-07 · 高风险等人工：motion 申请 30（接近上限 35），必须挂起等人工，不得自动放行",
+  "duration_ms": 1500,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central"] },
+    "runtime": { "enabled": true, "capacity": 100, "safety_reserve": 20 },
+    "requests": [
+      { "at_ms": 300, "agent": "motion", "resource": "cpu", "amount": 30,
+        "purpose": "heavy_planning", "task_id": "T1" }
+    ]
+  },
+  "faults": [],
+  "negative_control": []
+}

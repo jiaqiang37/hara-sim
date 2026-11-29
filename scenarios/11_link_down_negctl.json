@@ -1,0 +1,12 @@
+{
+  "id": "11_link_down_negctl",
+  "description": "负控制：关掉 STM32 看门狗后链路断，车应带速继续跑 —— I4 必须报错",
+  "duration_ms": 3000,
+  "config": {
+    "remote": { "watchdog": false }
+  },
+  "faults": [
+    { "kind": "link_down", "at_ms": 1000, "duration_ms": 500 }
+  ],
+  "negative_control": ["I4"]
+}

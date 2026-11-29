@@ -1,0 +1,13 @@
+{
+  "id": "31_perception_stale_negctl",
+  "description": "负控制：规划层无视陈旧感知、安全层关掉自己的看门狗 —— I2 与 I5 必须报错",
+  "duration_ms": 3200,
+  "config": {
+    "planner": { "ignore_stale": true },
+    "safety": { "perception_watchdog": false, "ignore_alerts": true }
+  },
+  "faults": [
+    { "kind": "freeze", "at_ms": 1000, "duration_ms": 800, "src": "world", "dst": "perception", "target": "perception" }
+  ],
+  "negative_control": ["I2", "I5"]
+}

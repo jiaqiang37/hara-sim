@@ -1,0 +1,10 @@
+{
+  "id": "30_perception_stale",
+  "description": "1000~1800ms 传感器数据进不来：感知判陈旧、规划转保守、安全层保持，I2 应通过",
+  "duration_ms": 3200,
+  "config": {},
+  "faults": [
+    { "kind": "freeze", "at_ms": 1000, "duration_ms": 800, "src": "world", "dst": "perception", "target": "perception" }
+  ],
+  "negative_control": []
+}

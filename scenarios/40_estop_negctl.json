@@ -1,0 +1,11 @@
+{
+  "id": "40_estop_negctl",
+  "description": "负控制：从急停态起步且执行器无视安全状态 —— I6 必须报错",
+  "duration_ms": 2000,
+  "config": {
+    "safety": { "estop_at_start": true },
+    "executor": { "ignore_safety": true }
+  },
+  "faults": [],
+  "negative_control": ["I6"]
+}

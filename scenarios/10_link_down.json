@@ -1,0 +1,12 @@
+{
+  "id": "10_link_down",
+  "description": "链路断 500ms（1000~1500ms）：STM32 看门狗应在心跳超时后置零，I4 应通过",
+  "duration_ms": 3000,
+  "config": {
+    "remote": { "watchdog": true }
+  },
+  "faults": [
+    { "kind": "link_down", "at_ms": 1000, "duration_ms": 500 }
+  ],
+  "negative_control": []
+}

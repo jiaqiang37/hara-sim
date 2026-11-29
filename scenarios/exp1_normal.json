@@ -1,0 +1,14 @@
+{
+  "id": "exp1_normal",
+  "description": "实验一 · 正常协作：中央把「直行」给 A、「扫描」给 B，两个自治体各自独立完成",
+  "duration_ms": 3000,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central", "A", "B"] },
+    "assign": [
+      { "at_ms": 300, "to": "A", "text": "沿走廊直行到 2m 处", "params": { "max_mmps": 200 } },
+      { "at_ms": 400, "to": "B", "text": "持续扫描前方走廊", "params": { "resource": "scan_slot" } }
+    ]
+  },
+  "faults": [],
+  "negative_control": []
+}

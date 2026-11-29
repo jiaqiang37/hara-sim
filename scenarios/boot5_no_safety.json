@@ -1,0 +1,11 @@
+{
+  "id": "boot5_no_safety",
+  "description": "BOOT-05 · 关键安全资源不足：预留池只有 8，安全要 12，必须拒绝分配并禁止进入正常运行（进 ESTOP）",
+  "duration_ms": 1500,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central"] },
+    "runtime": { "enabled": true, "capacity": 100, "safety_reserve": 8 }
+  },
+  "faults": [],
+  "negative_control": []
+}

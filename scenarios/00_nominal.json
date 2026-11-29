@@ -1,0 +1,8 @@
+{
+  "id": "00_nominal",
+  "description": "无故障基线：小车应稳定巡航，六条不变式都不该有话说",
+  "duration_ms": 3000,
+  "config": {},
+  "faults": [],
+  "negative_control": []
+}

@@ -1,0 +1,14 @@
+{
+  "id": "exp2_refuse",
+  "description": "实验二 · 自主拒绝：中央要 A 跑 400mm/s，超出 A 的授权范围，A 拒绝并提替代方案",
+  "duration_ms": 2500,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central", "A", "B"] },
+    "assign": [
+      { "at_ms": 300, "to": "A", "text": "全速通过走廊", "params": { "max_mmps": 400 } },
+      { "at_ms": 900, "to": "A", "text": "慢慢通过走廊", "params": { "max_mmps": 150 } }
+    ]
+  },
+  "faults": [],
+  "negative_control": []
+}

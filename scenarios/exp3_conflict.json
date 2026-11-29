@@ -1,0 +1,14 @@
+{
+  "id": "exp3_conflict",
+  "description": "实验三 · 资源冲突：扫描槽容量被占满，B 申请失败上报冲突，中央仲裁",
+  "duration_ms": 2500,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central", "A", "B"], "scan_slots": 0 },
+    "assign": [
+      { "at_ms": 300, "to": "A", "text": "沿走廊直行", "params": { "max_mmps": 180 } },
+      { "at_ms": 350, "to": "B", "text": "高密度扫描", "params": { "resource": "scan_slot" } }
+    ]
+  },
+  "faults": [],
+  "negative_control": []
+}

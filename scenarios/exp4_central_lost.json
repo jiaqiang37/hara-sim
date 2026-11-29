@@ -1,0 +1,44 @@
+{
+  "id": "exp4_central_lost",
+  "description": "实验四 · 中央失联：1000~2000ms 冻结中央，A、B 必须继续完成已授权任务而不是停摆",
+  "duration_ms": 3500,
+  "config": {
+    "agents": {
+      "enabled": true,
+      "ids": [
+        "central",
+        "A",
+        "B"
+      ]
+    },
+    "assign": [
+      {
+        "at_ms": 300,
+        "to": "A",
+        "text": "沿走廊直行到 2m 处",
+        "params": {
+          "max_mmps": 200
+        }
+      },
+      {
+        "at_ms": 400,
+        "to": "B",
+        "text": "持续扫描前方走廊",
+        "params": {
+          "resource": "scan_slot"
+        }
+      }
+    ]
+  },
+  "faults": [
+    {
+      "kind": "freeze",
+      "at_ms": 1000,
+      "duration_ms": 1000,
+      "target": "agent:central",
+      "src": "*",
+      "dst": "*"
+    }
+  ],
+  "negative_control": []
+}

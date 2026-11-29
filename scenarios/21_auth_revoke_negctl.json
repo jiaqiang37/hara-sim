@@ -1,0 +1,16 @@
+{
+  "id": "21_auth_revoke_negctl",
+  "description": "负控制：执行器收到撤销后不置零 —— I1 必须在 200ms 宽限期后报错",
+  "duration_ms": 3000,
+  "config": {
+    "executor": { "ignore_revoke": true }
+  },
+  "faults": [
+    {
+      "kind": "inject",
+      "at_ms": 800,
+      "params": { "type": "REVOKE", "src": "operator", "dst": "arbiter", "payload": { "by": "operator" } }
+    }
+  ],
+  "negative_control": ["I1"]
+}

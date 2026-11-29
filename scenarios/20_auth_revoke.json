@@ -1,0 +1,14 @@
+{
+  "id": "20_auth_revoke",
+  "description": "800ms 时上位机收回执行授权：执行器应自停，I1 应通过",
+  "duration_ms": 3000,
+  "config": {},
+  "faults": [
+    {
+      "kind": "inject",
+      "at_ms": 800,
+      "params": { "type": "REVOKE", "src": "operator", "dst": "arbiter", "payload": { "by": "operator" } }
+    }
+  ],
+  "negative_control": []
+}

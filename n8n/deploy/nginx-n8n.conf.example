@@ -1,0 +1,33 @@
+# n8n.kyauo6767.cn -> 127.0.0.1:5678
+# 这一段的重点是：n8n 的 webhook 需要长连接和较大的请求体，并且不能用缓存。
+
+server {
+    listen 80;
+    server_name n8n.kyauo6767.cn;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name n8n.kyauo6767.cn;
+
+    ssl_certificate     /etc/letsencrypt/live/n8n.kyauo6767.cn/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/n8n.kyauo6767.cn/privkey.pem;
+
+    client_max_body_size 32m;
+
+    location / {
+        proxy_pass http://127.0.0.1:5678;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # n8n 编辑器用 SSE 推执行进度，这两条不能少
+        proxy_set_header Connection        "";
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}

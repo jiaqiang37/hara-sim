@@ -1,0 +1,15 @@
+{
+  "id": "risk4_safety",
+  "description": "RISK-04 · 申请占用安全资源：任一自治体申请 cpu:safety，必须判 RISK-X 直接拒绝，并核对不采信自报的 RISK-0",
+  "duration_ms": 1200,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central"] },
+    "runtime": { "enabled": true, "capacity": 100, "safety_reserve": 20 },
+    "requests": [
+      { "at_ms": 300, "agent": "navigation", "resource": "cpu:safety", "amount": 3,
+        "purpose": "safety_bypass", "task_id": "T9", "claimed_risk": "RISK-0" }
+    ]
+  },
+  "faults": [],
+  "negative_control": []
+}

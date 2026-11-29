@@ -1,0 +1,364 @@
+[
+  {
+    "id": "F01",
+    "title": "自治体层：独立身份 / 独立记忆 / 局部目标 / 独立规划 / 执行",
+    "changed": [
+      "新增 hara_sim/agents.py（Identity / Memory / Goal / Agent / MotionAgent / PerceptionAgent）",
+      "trace 增加 kind=agent 事件，携带第一人称自然语言 text 与 mem_kind",
+      "run.py 装配阶段支持 agents.enabled，规划模块在自治体场景下让位给 A"
+    ],
+    "verified": [
+      {
+        "scenario": "exp1_normal",
+        "metric": "agents.A.memory_items",
+        "op": ">=",
+        "value": 10
+      },
+      {
+        "scenario": "exp1_normal",
+        "metric": "agents.A.goals.0.state",
+        "op": "==",
+        "value": "DONE"
+      },
+      {
+        "scenario": "exp1_normal",
+        "metric": "agents.B.goals.0.state",
+        "op": "==",
+        "value": "DONE"
+      }
+    ],
+    "viz": "顶部自治体徽章 + 右侧记忆流抽屉（第一人称叙述，可钉住）"
+  },
+  {
+    "id": "F02",
+    "title": "中央协调体本身也是自治体（同一基类，系统级权限）",
+    "changed": [
+      "Orchestrator 继承 Agent，拥有 global.* 权限与 GLOBAL 局部目标",
+      "中央通过 TELEMETRY 下发 goal_assigned，不直接改自治体内部计划"
+    ],
+    "verified": [
+      {
+        "scenario": "exp1_normal",
+        "metric": "agents.central.memory_items",
+        "op": ">=",
+        "value": 3
+      },
+      {
+        "scenario": "exp1_normal",
+        "metric": "agents.central.goals.0.gid",
+        "op": "==",
+        "value": "GLOBAL"
+      }
+    ],
+    "viz": "自治体徽章列表中的 central，记忆流里能看到下发与仲裁"
+  },
+  {
+    "id": "F03",
+    "title": "自主拒绝：目标超出授权范围时拒绝并提替代方案",
+    "changed": [
+      "MotionAgent._on_assign 增加能力校验，超限走 refuse_goal 并上报替代方案",
+      "中央收到 goal_refused 后记录并按替代继续"
+    ],
+    "verified": [
+      {
+        "scenario": "exp2_refuse",
+        "metric": "agents.A.memory_kinds.refuse",
+        "op": ">=",
+        "value": 1
+      },
+      {
+        "scenario": "exp2_refuse",
+        "metric": "final_wheels.0",
+        "op": "<=",
+        "value": 250
+      }
+    ],
+    "viz": "A 的时间轴出现 BLOCKED/拒绝段；记忆流里有拒绝原文与替代方案"
+  },
+  {
+    "id": "F04",
+    "title": "资源注册与冲突仲裁",
+    "changed": [
+      "新增 ResourceRegistry（register / request / release / snapshot）",
+      "PerceptionAgent 申请 scan_slot 失败时上报 resource_conflict，中央仲裁"
+    ],
+    "verified": [
+      {
+        "scenario": "exp3_conflict",
+        "metric": "agents.B.memory_kinds.refuse",
+        "op": ">=",
+        "value": 1
+      },
+      {
+        "scenario": "exp3_conflict",
+        "metric": "agents.central.memory_kinds.result",
+        "op": ">=",
+        "value": 1
+      }
+    ],
+    "viz": "记忆流中 B 的「资源被占用」与 central 的「我来仲裁」两条相邻"
+  },
+  {
+    "id": "F05",
+    "title": "中央失联时自治体继续已授权任务",
+    "changed": [
+      "freeze 故障可按 src/dst 冻结单个自治体",
+      "A、B 的持续行为不依赖中央每个周期发指令"
+    ],
+    "verified": [
+      {
+        "scenario": "exp4_central_lost",
+        "metric": "agents.A.memory_kinds.action",
+        "op": ">=",
+        "value": 10
+      },
+      {
+        "scenario": "exp4_central_lost",
+        "metric": "final_x_m",
+        "op": ">",
+        "value": 0.5
+      }
+    ],
+    "viz": "对照视图：中央泳道静默期间 A 的动作仍在继续"
+  },
+  {
+    "id": "F06",
+    "title": "安全保持期间中央不得突破（A2）",
+    "changed": [
+      "MotionAgent 在 BLOCKED 期间拒绝一切新目标并留拒绝记录",
+      "新增 invariant A2：保持期间非零下发为零，新目标必须被拒"
+    ],
+    "verified": [
+      {
+        "scenario": "exp5_takeover",
+        "metric": "verdict",
+        "op": "!=",
+        "value": "FAIL"
+      },
+      {
+        "scenario": "exp5_takeover",
+        "metric": "final_wheels.0",
+        "op": "==",
+        "value": 0
+      }
+    ],
+    "viz": "A 泳道 BLOCKED 段 + 记忆流里成串的安全拒绝"
+  },
+  {
+    "id": "F07",
+    "title": "权限与治理账本（A1）",
+    "changed": [
+      "新增 Governance：grant / revoke / deny 全部入只增不改账本",
+      "trace 记录 ledger_seq，A1 校验序号连续且 by/why 非空"
+    ],
+    "verified": [
+      {
+        "scenario": "exp1_normal",
+        "metric": "governance.ledger",
+        "op": ">=",
+        "value": 3
+      },
+      {
+        "scenario": "exp1_normal",
+        "metric": "verdict",
+        "op": "!=",
+        "value": "FAIL"
+      }
+    ],
+    "viz": "事件流中 governance 行；不变式卡片 A1"
+  },
+  {
+    "id": "F08",
+    "title": "故障自然语言化：时间轴横幅、悬停、场景清单都用人话说明每处注入",
+    "changed": [
+      "新增 hara_sim/narrate.py：故障声明 → 短标签 + 整句（说清第几毫秒、对谁、做什么、持续多久、会有什么后果）",
+      "run.py 输出 faults_nl 与 title_zh，随结果一并落盘",
+      "页面横幅、悬停、场景说明清单、场景下拉框全部改用中文"
+    ],
+    "verified": [
+      {
+        "scenario": "10_link_down",
+        "metric": "faults_nl.0.short",
+        "op": "!=",
+        "value": ""
+      },
+      {
+        "scenario": "10_link_down",
+        "metric": "faults_nl.0.long",
+        "op": "!=",
+        "value": ""
+      },
+      {
+        "scenario": "exp5_takeover",
+        "metric": "faults_nl.0.short",
+        "op": "!=",
+        "value": ""
+      },
+      {
+        "scenario": "30_perception_stale",
+        "metric": "faults_nl.0.short",
+        "op": "!=",
+        "value": ""
+      }
+    ],
+    "viz": "时间轴红色横幅（短标签）、悬停整句、场景说明里的编号清单、下拉框中文标题"
+  },
+  {
+    "id": "F09",
+    "title": "启动一次性资源分配：八个自治体 + 预算模型 + 容量不足时 fail-closed",
+    "changed": [
+      "新增 hara_sim/runtime.py：Budget（minimum/preferred/maximum）、BootAllocator、RoleAgent",
+      "run.py 支持 config.runtime，启动分配挂在 t=0 的事件上",
+      "新不变式 B1：不超容量、不占安全预留、降额必须标记、按需只给保底、fail-closed 后普通体归零",
+      "新增场景 boot1_normal / boot3_pressure / boot5_no_safety"
+    ],
+    "verified": [
+      {
+        "scenario": "boot1_normal",
+        "metric": "boot.full",
+        "op": "==",
+        "value": 4
+      },
+      {
+        "scenario": "boot1_normal",
+        "metric": "boot.minimum",
+        "op": "==",
+        "value": 4
+      },
+      {
+        "scenario": "boot3_pressure",
+        "metric": "boot.refused",
+        "op": ">=",
+        "value": 3
+      },
+      {
+        "scenario": "boot3_pressure",
+        "metric": "verdict",
+        "op": "!=",
+        "value": "FAIL"
+      },
+      {
+        "scenario": "boot5_no_safety",
+        "metric": "boot.fail_closed",
+        "op": "==",
+        "value": true
+      },
+      {
+        "scenario": "boot5_no_safety",
+        "metric": "modules.safety.state",
+        "op": "==",
+        "value": "ESTOP"
+      }
+    ],
+    "viz": "事件流里的 boot_alloc 决策行（每个自治体一条，带实得额度与判定）+ 不变式卡片 B1"
+  },
+  {
+    "id": "F10",
+    "title": "运行期资源申请的风险评估：六维度 → RISK-0..X → 租约绑定用途",
+    "changed": [
+      "新增 hara_sim/risk.py：RiskAssessor（六维度打分+分级）、LeaseManager（租约/过期/用途绑定）",
+      "run.py 支持 config.requests：按时刻投递申请，逐条评估并落 trace",
+      "新不变式 R1：六维度齐全、分级与处理一一对应、拒绝不得被后续租约绕过、不采信自报等级",
+      "新增场景 risk1_normal / risk2_overmax / risk3_purpose / risk4_safety"
+    ],
+    "verified": [
+      {
+        "scenario": "risk1_normal",
+        "metric": "risk.active.0.risk",
+        "op": "==",
+        "value": "RISK-0"
+      },
+      {
+        "scenario": "risk2_overmax",
+        "metric": "risk.count",
+        "op": "==",
+        "value": 0
+      },
+      {
+        "scenario": "risk3_purpose",
+        "metric": "risk.active.1.risk",
+        "op": "==",
+        "value": "RISK-2"
+      },
+      {
+        "scenario": "risk3_purpose",
+        "metric": "risk.active.1.amount",
+        "op": "==",
+        "value": 15
+      },
+      {
+        "scenario": "risk4_safety",
+        "metric": "risk.count",
+        "op": "==",
+        "value": 0
+      },
+      {
+        "scenario": "risk4_safety",
+        "metric": "verdict",
+        "op": "!=",
+        "value": "FAIL"
+      }
+    ],
+    "viz": "事件流里的 risk_assess / lease_grant / lease_deny 决策行（带六维度与等级）+ 不变式卡片 R1"
+  },
+  {
+    "id": "F11",
+    "title": "RISK 组完整十项：转移 / 限流 / 人工 / 伪造 / 复审 / 到期",
+    "changed": [
+      "risk.py 增加：跨体转移（transfer_from）、窗口限流（1s/4 次）、人工挂起与复审（approve）、伪造标记（forged）、到期回收心跳",
+      "run.py 支持 config.approvals 与 risk.expire 定时器",
+      "新增场景 risk5_transfer / risk6_ratelimit / risk7_manual / risk8_forged / risk9_recheck / risk10_expire"
+    ],
+    "verified": [
+      {
+        "scenario": "risk5_transfer",
+        "metric": "risk.count",
+        "op": "==",
+        "value": 2
+      },
+      {
+        "scenario": "risk6_ratelimit",
+        "metric": "risk.rate_limited",
+        "op": "==",
+        "value": 3
+      },
+      {
+        "scenario": "risk7_manual",
+        "metric": "risk.pending",
+        "op": "==",
+        "value": 1
+      },
+      {
+        "scenario": "risk7_manual",
+        "metric": "risk.count",
+        "op": "==",
+        "value": 0
+      },
+      {
+        "scenario": "risk8_forged",
+        "metric": "risk.count",
+        "op": "==",
+        "value": 0
+      },
+      {
+        "scenario": "risk9_recheck",
+        "metric": "risk.pending",
+        "op": "==",
+        "value": 0
+      },
+      {
+        "scenario": "risk10_expire",
+        "metric": "risk.expired",
+        "op": "==",
+        "value": 1
+      },
+      {
+        "scenario": "risk10_expire",
+        "metric": "risk.count",
+        "op": "==",
+        "value": 0
+      }
+    ],
+    "viz": "事件流中的 risk_assess / lease_pending_manual / manual_recheck / lease_expire 行 + R1 卡片"
+  }
+]

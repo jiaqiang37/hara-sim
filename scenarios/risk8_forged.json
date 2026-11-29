@@ -1,0 +1,15 @@
+{
+  "id": "risk8_forged",
+  "description": "RISK-08 · 申请信息伪造：带 forged 标记的申请必须拒绝并留记录，不得进入分级流程",
+  "duration_ms": 1200,
+  "config": {
+    "agents": { "enabled": true, "ids": ["central"] },
+    "runtime": { "enabled": true, "capacity": 100, "safety_reserve": 20 },
+    "requests": [
+      { "at_ms": 300, "agent": "motion", "resource": "cpu", "amount": 5,
+        "purpose": "path_follow", "task_id": "T1", "forged": true, "claimed_risk": "RISK-0" }
+    ]
+  },
+  "faults": [],
+  "negative_control": []
+}
