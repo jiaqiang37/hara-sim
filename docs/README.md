@@ -85,3 +85,10 @@ docs/
 ## 未发布内容说明
 
 以下内容**不入库**（见根目录 `.gitignore`）：`runs/`（运行产物）、`dist/`（部署副本）、`viz/.deploy_token`（密钥）。
+
+
+## 独立审计入口
+
+| 文档 | 说明 |
+|---|---|
+| [025-INDEPENDENT-AUDIT-BRIEF.md](audits/025-INDEPENDENT-AUDIT-BRIEF.md) | **025 独立审计入口**：审计目标、固定 commit、阅读入口、边界、交付要求。刻意不含既往审查结论，供审计者独立判断 |
