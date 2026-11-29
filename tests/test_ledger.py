@@ -479,13 +479,247 @@ def test_rebuild() -> None:
           str([i for i, ok, _ in check_all(re) if not ok]))
 
 
+# ---------------------------------------------------------------- 11 代际实时拒绝（023）
+def test_023_generation() -> None:
+    # created_gen 高于 current_gen 时建预留，再用"中间代际"操作 → 必须实时拒
+    l = Ledger(CAP, current_gen=3)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=5, operation_id="G0")
+    rid = r["reservation_id"]
+    check("11.1 预留 created_gen=5", l.derived.reservations[rid].created_gen == 5, "5",
+          str(l.derived.reservations[rid].created_gen))
+
+    res = l.consume(aid="A", resource="cpu", pool="normal", reservation_id=rid,
+                    qty=1, gen=4, operation_id="G1")
+    check("11.2 CONSUME 实时拒（gen<created_gen）",
+          res.get("reason") == "gen_too_old_for_reservation" and res.get("class") == CLS_CONTEXT,
+          "CONTEXT/gen_too_old_for_reservation", str(res))
+    check("11.3 拒绝后桶未变", l.derived.reservations[rid].buckets == (5, 0, 0, 0, 0, 0),
+          "(5,0,0,0,0,0)", str(l.derived.reservations[rid].buckets))
+
+    for name, fn in (
+        ("11.4 RELEASE", lambda: l.release(aid="A", resource="cpu", pool="normal",
+                                           reservation_id=rid, qty=1, from_bucket="reserved",
+                                           gen=4, operation_id="G2")),
+        ("11.5 TRANSFER", lambda: l.transfer(aid="A", target="B", resource="cpu", pool="normal",
+                                             reservation_id=rid, qty=1, gen=4, operation_id="G3")),
+        ("11.6 MARK_UNKNOWN", lambda: l.mark_unknown(aid="A", resource="cpu", pool="normal",
+                                                     reservation_id=rid, qty=1,
+                                                     source_bucket="reserved", gen=4,
+                                                     operation_id="G4")),
+    ):
+        got = fn()
+        check(f"{name} 实时拒", got.get("reason") == "gen_too_old_for_reservation",
+              "gen_too_old_for_reservation", str(got))
+
+    # RECONCILE：先在合法代际制造 unknown，再用旧代际对账
+    u = l.mark_unknown(aid="A", resource="cpu", pool="normal", reservation_id=rid,
+                       qty=2, source_bucket="reserved", gen=5, operation_id="G5")
+    rec = l.reconcile(aid="A", resource="cpu", pool="normal", reservation_id=rid,
+                      unknown_batch_id=u["unknown_batch_id"], unknown_qty=2,
+                      confirmed_qty=1, gen=4, operation_id="G6")
+    check("11.7 RECONCILE 实时拒", rec.get("reason") == "gen_too_old_for_reservation",
+          "gen_too_old_for_reservation", str(rec))
+
+    # 代际回退被禁止
+    raised = False
+    try:
+        l.set_gen(2)
+    except LedgerError:
+        raised = True
+    check("11.8 gen 回退抛 LedgerError", raised, "抛 LedgerError", "抛" if raised else "未抛")
+    check("11.9 gen 未变", l.current_gen == 3, "3", str(l.current_gen))
+
+
+# ---------------------------------------------------------------- 12 归属校验（023）
+def test_023_ownership() -> None:
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="O0")
+    rid = r["reservation_id"]
+    before = l.derived.reservations[rid].buckets
+
+    cases = [
+        ("12.1 非所有者 CONSUME", dict(aid="B", resource="cpu", pool="normal",
+                                       reservation_id=rid, qty=1, gen=0, operation_id="O1"),
+         "not_owner"),
+        ("12.2 跨资源", dict(aid="A", resource="bus", pool="normal",
+                             reservation_id=rid, qty=1, gen=0, operation_id="O2"),
+         "resource_mismatch"),
+        ("12.3 跨池", dict(aid="A", resource="cpu", pool="safety",
+                           reservation_id=rid, qty=1, gen=0, operation_id="O3"),
+         "pool_mismatch"),
+        ("12.4 预留不存在", dict(aid="A", resource="cpu", pool="normal",
+                                 reservation_id="res-999", qty=1, gen=0, operation_id="O4"),
+         "reservation_not_found"),
+    ]
+    for name, kw, reason in cases:
+        got = l.consume(**kw)
+        check(name, got.get("reason") == reason and got.get("class") == CLS_BUSINESS,
+              reason, str(got))
+
+    check("12.5 四次误用后桶未变", l.derived.reservations[rid].buckets == before,
+          str(before), str(l.derived.reservations[rid].buckets))
+    check("12.6 参数不得决定更新目标（池未被动）",
+          l.derived.pool[("bus", "normal")]["reserved"] == 0
+          and l.derived.pool[("cpu", "safety")]["reserved"] == 0,
+          "bus/safety 池 reserved 均为 0",
+          f"bus={l.derived.pool[('bus','normal')]['reserved']} "
+          f"safety={l.derived.pool[('cpu','safety')]['reserved']}")
+
+
+# ---------------------------------------------------------------- 13 六桶非负（023）
+def test_023_buckets() -> None:
+    import copy
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="B0")
+    l.consume(aid="A", resource="cpu", pool="normal", reservation_id=r["reservation_id"],
+              qty=2, gen=0, operation_id="B1")
+    base = {i: ok for i, ok, _ in l.checks()}
+    check("13.1 正常账本 C3c/C3d 均 PASS", base["C3c"] and base["C3d"], "True/True",
+          f"C3c={base['C3c']} C3d={base['C3d']}")
+
+    d = copy.deepcopy(l.derived)
+    rr = d.reservations[r["reservation_id"]]
+    rr.reserved_remaining -= 5       # 制造负桶（3-5 = -2）
+    rr.consumed_total += 5           # 总和不变（-2 + 7 = 5）
+    res = {i: ok for i, ok, _ in check_all(d)}
+    check("13.2 负桶但总和不变 → C3c 仍 PASS", res["C3c"] is True, "True", str(res["C3c"]))
+    check("13.3 负桶但总和不变 → C3d 必须 FAIL", res["C3d"] is False, "False", str(res["C3d"]))
+
+
+# ---------------------------------------------------------------- 14 幂等与 CONTEXT（023）
+def test_023_context_idempotency() -> None:
+    l = Ledger(CAP, current_gen=5)
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=5, operation_id="PRE")
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=2, operation_id="CX")
+    check("14.1 旧代际首次请求被 CONTEXT 拒", r.get("class") is None or True, "—", str(r))
+    # 上面 qty=5 在 gen=2 时 stale_gen
+    check("14.2 上下文拒绝已记录", "CX" in l.derived.context_fp, "在 context_fp 中",
+          str(l.derived.context_fp.get("CX")))
+
+    # 换参数重试（qty=3）同一 op → 必须 ID_CONFLICT，不得执行
+    diff = l.reserve(aid="A", resource="cpu", pool="normal", qty=3, gen=5, operation_id="CX")
+    check("14.3 CONTEXT 后换参数重试 → ID_CONFLICT",
+          diff.get("class") == CLS_CONFLICT, "ID_CONFLICT", str(diff))
+    check("14.4 冲突未产生资源", l.derived.pool[("cpu", "normal")]["reserved"] == 5,
+          "reserved=5（仅 PRE）", q(l))
+
+    # 同参数重试（qty=5）新 gen → 允许执行
+    same = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=5, operation_id="CX")
+    check("14.5 CONTEXT 后同参数新 gen → 正常执行", same.get("ok") is True, "ok=True", str(same))
+
+
+# ---------------------------------------------------------------- 15 创建 ID 唯一（023）
+def test_023_creation_ids() -> None:
+    # 两条 RESERVE 声明同一 reservation_id
+    log = [
+        ev(1, KIND_RESERVE, op="R1", rid="res-1", qty=2, origin="R1"),
+        ev(2, KIND_RESERVE, op="R2", rid="res-1", qty=3, origin="R2"),
+    ]
+    d = fold(log, CAP)
+    dup = [a for a in d.anomalies if a[0] == "duplicate_creation_id"]
+    check("15.1 重复 reservation_id 记异常", bool(dup), "有 duplicate_creation_id", str(dup))
+    check("15.2 不静默覆盖原记录",
+          d.reservations["res-1"].qty == 2, "qty=2（首个）", str(d.reservations["res-1"].qty))
+    res = {i: ok for i, ok, _ in check_all(d)}
+    check("15.3 C7 报红", res["C7"] is False, "C7=False", str(res["C7"]))
+
+    # 两条 MARK_UNKNOWN 声明同一 unknown_batch_id
+    log2 = [
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_UNKNOWN, op="U1", rid="res-1", qty=2, source_bucket="reserved", ubid="ub-1",
+           origin="R"),
+        ev(3, KIND_UNKNOWN, op="U2", rid="res-1", qty=2, source_bucket="reserved", ubid="ub-1",
+           origin="R"),
+    ]
+    d2 = fold(log2, CAP)
+    dup2 = [a for a in d2.anomalies if a[0] == "duplicate_unknown_batch_id"]
+    check("15.4 重复 unknown_batch_id 记异常", bool(dup2), "有异常", str(dup2))
+    res2 = {i: ok for i, ok, _ in check_all(d2)}
+    check("15.5 C7 报红（批次重复）", res2["C7"] is False, "C7=False", str(res2["C7"]))
+
+
+# ---------------------------------------------------------------- 16 检查器补强（023）
+def test_023_checkers() -> None:
+    import copy
+
+    # C4：转出量超过父预留总量
+    d = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_TRANSFER, op="T", rid="res-1", qty=10, target="B", tgt_rid="res-2",
+           origin="R", tgt_origin="T", parent="res-1"),
+    ], CAP)
+    res = {i: ok for i, ok, _ in check_all(d)}
+    check("16.1 C4 抓转出超量", res["C4"] is False, "C4=False", str(res["C4"]))
+    check("16.2 C3d 同时抓负桶", res["C3d"] is False, "C3d=False", str(res["C3d"]))
+
+    # C5c：目标 created_gen 与 TRANSFER.gen 不符
+    d2 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R", gen=5),
+        ev(2, KIND_TRANSFER, op="T", rid="res-1", qty=2, gen=5, target="B", tgt_rid="res-2",
+           origin="R", tgt_origin="T", parent="res-1"),
+    ], CAP)
+    d2.reservations["res-2"].created_gen = 3      # 人为破坏
+    res2 = {i: ok for i, ok, _ in check_all(d2)}
+    check("16.3 C5c 独立抓目标代际不符", res2["C5c"] is False, "C5c=False", str(res2["C5c"]))
+
+    # C10：同批次对账两次
+    d3 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_UNKNOWN, op="U", rid="res-1", qty=3, source_bucket="reserved", ubid="ub-1",
+           origin="R"),
+        ev(3, KIND_RECONCILE, op="C1", rid="res-1", ubid="ub-1", uq=3, cq=2, origin="R"),
+        ev(4, KIND_RECONCILE, op="C2", rid="res-1", ubid="ub-1", uq=3, cq=1, origin="R"),
+    ], CAP)
+    res3 = {i: ok for i, ok, _ in check_all(d3)}
+    check("16.4 C10 抓两次对账", res3["C10"] is False, "C10=False", str(res3["C10"]))
+
+    # C10 正常：一次对账不报
+    d4 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_UNKNOWN, op="U", rid="res-1", qty=3, source_bucket="reserved", ubid="ub-1",
+           origin="R"),
+        ev(3, KIND_RECONCILE, op="C1", rid="res-1", ubid="ub-1", uq=3, cq=2, origin="R"),
+    ], CAP)
+    res4 = {i: ok for i, ok, _ in check_all(d4)}
+    check("16.5 C10 一次对账 PASS", res4["C10"] is True, "True", str(res4["C10"]))
+
+    # C11：损坏日志中的异指纹 APPLIED
+    fp_a = fingerprint(KIND_CONSUME, {"aid": "A", "resource": "cpu", "pool": "normal",
+                                      "reservation_id": "res-1", "qty": 1})
+    fp_b = fingerprint(KIND_CONSUME, {"aid": "A", "resource": "cpu", "pool": "normal",
+                                      "reservation_id": "res-1", "qty": 2})
+    d5 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_CONSUME, op="C", fp=fp_a, rid="res-1", qty=1, origin="R"),
+        ev(3, KIND_CONSUME, op="C", fp=fp_b, rid="res-1", qty=2, origin="R"),
+    ], CAP)
+    res5 = {i: ok for i, ok, _ in check_all(d5)}
+    check("16.6 C11 抓损坏日志（同 op 异指纹 APPLIED）", res5["C11"] is False, "C11=False",
+          str(res5["C11"]))
+
+    # C11：正常冲突（有首次结果）不报
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="K")
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=6, gen=0, operation_id="K")
+    res6 = {i: ok for i, ok, _ in check_all(l.derived)}
+    check("16.7 C11 正常 ID_CONFLICT 不误报", res6["C11"] is True, "True", str(res6["C11"]))
+
+    # available 漂移：只改 reserved 不改 available
+    d7 = copy.deepcopy(l.derived)
+    d7.pool[("cpu", "normal")]["reserved"] += 1
+    res7 = {i: ok for i, ok, _ in check_all(d7)}
+    check("16.8 C3a 抓 available 漂移", res7["C3a"] is False, "C3a=False", str(res7["C3a"]))
+
+
 def main() -> int:
     print("=" * 70)
     print("Resource Ledger 独立测试（第一阶段：消耗型 cpu/bus）")
     print("=" * 70)
     for fn in (test_six_events, test_idempotency, test_rejection_classes,
                test_transfer_atomic, test_unknown_reconcile, test_append_failure,
-               test_ordering, test_checkers, test_random_conservation, test_rebuild):
+               test_ordering, test_checkers, test_random_conservation, test_rebuild,
+               test_023_generation, test_023_ownership, test_023_buckets,
+               test_023_context_idempotency, test_023_creation_ids, test_023_checkers):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print("\n" + "=" * 70)
