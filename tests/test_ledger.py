@@ -591,8 +591,10 @@ def test_023_context_idempotency() -> None:
     l = Ledger(CAP, current_gen=5)
     l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=5, operation_id="PRE")
     r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=2, operation_id="CX")
-    check("14.1 旧代际首次请求被 CONTEXT 拒", r.get("class") is None or True, "—", str(r))
-    # 上面 qty=5 在 gen=2 时 stale_gen
+    check("14.1 旧代际首次请求被 CONTEXT 拒",
+          r.get("ok") is False and r.get("class") == CLS_CONTEXT
+          and r.get("reason") == "stale_gen",
+          "CONTEXT/stale_gen", str(r))
     check("14.2 上下文拒绝已记录", "CX" in l.derived.context_fp, "在 context_fp 中",
           str(l.derived.context_fp.get("CX")))
 
@@ -711,6 +713,154 @@ def test_023_checkers() -> None:
     check("16.8 C3a 抓 available 漂移", res7["C3a"] is False, "C3a=False", str(res7["C3a"]))
 
 
+# ---------------------------------------------------------------- 17 重建不得虚假 APPLIED（025 P0）
+def test_025_no_false_applied() -> None:
+    # 17.1/17.2 重复 reservation_id：第二个 op 不得进入 APPLIED
+    log = [
+        ev(1, KIND_RESERVE, op="R1", rid="res-1", qty=2, origin="R1"),
+        ev(2, KIND_RESERVE, op="R2", rid="res-1", qty=3, origin="R2"),
+    ]
+    d = fold(log, CAP)
+    check("17.1 重复创建：第二个 op 不在 result_index", "R2" not in d.result_index,
+          "R2 无结果", f"keys={sorted(d.result_index)}")
+    check("17.2 未应用事件进 not_applied",
+          [x[0] for x in d.not_applied] == ["R2"], "['R2']", str(d.not_applied))
+    check("17.3 result_index 与账本一致（res-1 仍是首个 qty=2）",
+          d.reservations["res-1"].qty == 2, "qty=2", str(d.reservations["res-1"].qty))
+    check("17.4 未应用不得产生资源",
+          d.pool[("cpu", "normal")]["reserved"] == 2, "reserved=2", q_pool(d))
+
+    # 17.5/17.6 重复 unknown_batch_id
+    log2 = [
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_UNKNOWN, op="U1", rid="res-1", qty=2, source_bucket="reserved",
+           ubid="ub-1", origin="R"),
+        ev(3, KIND_UNKNOWN, op="U2", rid="res-1", qty=2, source_bucket="reserved",
+           ubid="ub-1", origin="R"),
+    ]
+    d2 = fold(log2, CAP)
+    check("17.5 重复批次：第二个 op 不在 result_index", "U2" not in d2.result_index,
+          "U2 无结果", f"keys={sorted(d2.result_index)}")
+    check("17.6 两次标记只生效一次（unknown=2）",
+          d2.pool[("cpu", "normal")]["unknown"] == 2, "unknown=2",
+          str(d2.pool[("cpu", "normal")]))
+
+    # 17.7 事件指向不存在的预留 → 不应用
+    log3 = [
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_CONSUME, op="C", rid="res-404", qty=1, origin="R"),
+    ]
+    d3 = fold(log3, CAP)
+    check("17.7 无主事件不应用", "C" not in d3.result_index and bool(d3.not_applied),
+          "C 无结果且进 not_applied",
+          f"keys={sorted(d3.result_index)} na={d3.not_applied}")
+
+    # 17.8 正常路径仍应 APPLIED（防过度收紧）
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="OK")
+    check("17.8 正常 RESERVE 仍是 APPLIED",
+          l.derived.result_index["OK"][1].startswith("APPLIED"),
+          "APPLIED:*", l.derived.result_index["OK"][1])
+    check("17.9 正常路径 not_applied 为空", l.derived.not_applied == [], "[]",
+          str(l.derived.not_applied))
+
+
+def q_pool(d) -> str:
+    p = d.pool[("cpu", "normal")]
+    return f"avail={p['available']} reserved={p['reserved']} consumed={p['consumed']}"
+
+
+# ---------------------------------------------------------------- 18 C4 来源继承（025 P1）
+def test_025_origin_strict() -> None:
+    # 18.1 后续事件 origin 为 None → C4 必须红（旧实现允许 None）
+    d = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_CONSUME, op="C", rid="res-1", qty=1, origin=None),
+    ], CAP)
+    res = {i: ok for i, ok, _ in check_all(d)}
+    check("18.1 origin=None 被 C4 抓", res["C4"] is False, "C4=False", str(res["C4"]))
+
+    # 18.2 origin 指向别的请求 → 红
+    d2 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_CONSUME, op="C", rid="res-1", qty=1, origin="OTHER"),
+    ], CAP)
+    res2 = {i: ok for i, ok, _ in check_all(d2)}
+    check("18.2 origin 错误被 C4 抓", res2["C4"] is False, "C4=False", str(res2["C4"]))
+
+    # 18.3 TRANSFER 的 target_origin 与目标预留 origin 不符 → 红
+    d3 = fold([
+        ev(1, KIND_RESERVE, op="R", rid="res-1", qty=5, origin="R"),
+        ev(2, KIND_TRANSFER, op="T", rid="res-1", qty=2, target="B", tgt_rid="res-2",
+           origin="R", tgt_origin="WRONG", parent="res-1"),
+    ], CAP)
+    res3 = {i: ok for i, ok, _ in check_all(d3)}
+    check("18.3 target_origin 不符被 C4 抓", res3["C4"] is False, "C4=False", str(res3["C4"]))
+
+    # 18.4 正常转移不误报
+    l = Ledger(CAP)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=0, operation_id="R")
+    l.transfer(aid="A", target="B", resource="cpu", pool="normal",
+               reservation_id=r["reservation_id"], qty=2, gen=0, operation_id="T")
+    res4 = {i: ok for i, ok, _ in check_all(l.derived)}
+    check("18.4 正常转移 C4 不误报", res4["C4"] is True, "True", str(res4["C4"]))
+
+
+# ---------------------------------------------------------------- 19 REJECTED 保留原始 gen（025 P1）
+def test_025_reject_gen() -> None:
+    l = Ledger(CAP, current_gen=5)
+    r = l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=2, operation_id="S1")
+    ctx = [e for e in l.events if e.kind == "REJECTED" and e.operation_id == "S1"]
+    check("19.1 stale_gen 拒绝保留原始 gen=2",
+          len(ctx) == 1 and ctx[0].gen == 2, "gen=2", f"gen={ctx[0].gen if ctx else '无事件'}")
+
+    # gen_too_old_for_reservation：created_gen=5 的预留，用 gen=4 消费
+    l2 = Ledger(CAP, current_gen=3)
+    r2 = l2.reserve(aid="A", resource="cpu", pool="normal", qty=5, gen=5, operation_id="S2")
+    l2.consume(aid="A", resource="cpu", pool="normal", reservation_id=r2["reservation_id"],
+               qty=1, gen=4, operation_id="S3")
+    ctx2 = [e for e in l2.events if e.kind == "REJECTED" and e.operation_id == "S3"]
+    check("19.2 gen_too_old 拒绝保留原始 gen=4",
+          len(ctx2) == 1 and ctx2[0].gen == 4, "gen=4",
+          f"gen={ctx2[0].gen if ctx2 else '无事件'}")
+    check("19.3 拒绝记录未被 current_gen 覆盖（current=3）",
+          ctx2[0].gen != 3, "≠3", f"gen={ctx2[0].gen if ctx2 else '无事件'}")
+
+
+# ---------------------------------------------------------------- 20 C6 三类全覆盖（025 P1）
+def test_025_c6_all_classes() -> None:
+    # 20.1 业务拒绝日志里 class 与 reason 不匹配 → C6 必须抓（验证 business_log 被读）
+    d = fold([
+        ev(1, KIND_REJECTED, op="X", cls=CLS_BUSINESS, reason="stale_gen"),
+    ], CAP)
+    res = {i: ok for i, ok, _ in check_all(d)}
+    check("20.1 C6 覆盖 BUSINESS 日志", res["C6"] is False, "C6=False", str(res["C6"]))
+
+    # 20.2 上下文拒绝 class/reason 不匹配
+    d2 = fold([ev(1, KIND_REJECTED, op="X", cls=CLS_CONTEXT, reason="insufficient")], CAP)
+    res2 = {i: ok for i, ok, _ in check_all(d2)}
+    check("20.2 C6 覆盖 CONTEXT 日志", res2["C6"] is False, "C6=False", str(res2["C6"]))
+
+    # 20.3 冲突拒绝 class/reason 不匹配
+    d3 = fold([ev(1, KIND_REJECTED, op="X", cls=CLS_CONFLICT, reason="insufficient")], CAP)
+    res3 = {i: ok for i, ok, _ in check_all(d3)}
+    check("20.3 C6 覆盖 ID_CONFLICT 日志", res3["C6"] is False, "C6=False", str(res3["C6"]))
+
+    # 20.4 三类都正常时不误报
+    l = Ledger(CAP, current_gen=5)
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=999, gen=5, operation_id="B")   # BUSINESS
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=1, operation_id="C")     # CONTEXT
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=1, gen=5, operation_id="D")
+    l.reserve(aid="A", resource="cpu", pool="normal", qty=2, gen=5, operation_id="D")     # CONFLICT
+    res4 = {i: ok for i, ok, _ in check_all(l.derived)}
+    check("20.5 三类正常 C6 PASS", res4["C6"] is True, "True", str(res4["C6"]))
+    check("20.6 三类日志各有记录",
+          len(l.derived.business_log) == 1 and len(l.derived.context_log) == 1
+          and len(l.derived.conflict_log) == 1,
+          "各 1 条",
+          f"{len(l.derived.business_log)}/{len(l.derived.context_log)}/{len(l.derived.conflict_log)}")
+
+
 def main() -> int:
     print("=" * 70)
     print("Resource Ledger 独立测试（第一阶段：消耗型 cpu/bus）")
@@ -719,7 +869,9 @@ def main() -> int:
                test_transfer_atomic, test_unknown_reconcile, test_append_failure,
                test_ordering, test_checkers, test_random_conservation, test_rebuild,
                test_023_generation, test_023_ownership, test_023_buckets,
-               test_023_context_idempotency, test_023_creation_ids, test_023_checkers):
+               test_023_context_idempotency, test_023_creation_ids, test_023_checkers,
+               test_025_no_false_applied, test_025_origin_strict, test_025_reject_gen,
+               test_025_c6_all_classes):
         print(f"\n--- {fn.__name__} ---")
         fn()
     print("\n" + "=" * 70)

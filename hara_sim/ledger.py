@@ -190,6 +190,8 @@ class Derived:
     creation: dict[str, Event] = field(default_factory=dict)
     batches: dict[str, dict[str, Any]] = field(default_factory=dict)
     context_fp: dict[str, str] = field(default_factory=dict)   # op -> 最近一次上下文拒绝指纹
+    business_log: list[Event] = field(default_factory=list)   # 025：业务拒绝事件（供 C6 全类覆盖）
+    not_applied: list[tuple] = field(default_factory=list)    # 025：记录但未应用的事件
 
     def available(self, resource: str, pool: str) -> int:
         return self.pool[(resource, pool)]["available"]
@@ -227,6 +229,7 @@ def fold(events: list[Event], cap: dict[tuple[str, str], int]) -> Derived:
                 d.context_log.append(e)
                 d.context_fp[e.operation_id] = e.fingerprint
             elif cls == CLS_BUSINESS:
+                d.business_log.append(e)                      # 025：供 C6 检查
                 d.result_index.setdefault(e.operation_id,
                                           (e.fingerprint, "BUSINESS_REJECTED:" + e.reason))
             else:
@@ -241,19 +244,21 @@ def fold(events: list[Event], cap: dict[tuple[str, str], int]) -> Derived:
                 d.anomalies.append(("replay_conflict", e.event_id))
             continue
 
-        _apply(d, e)
-        d.result_index[e.operation_id] = (e.fingerprint, "APPLIED:" + e.event_id)
+        if _apply(d, e):                                  # 025：未应用不得进 APPLIED
+            d.result_index[e.operation_id] = (e.fingerprint, "APPLIED:" + e.event_id)
+        else:
+            d.not_applied.append((e.operation_id, e.event_id))
 
     return d
 
 
-def _apply(d: Derived, e: Event) -> None:
+def _apply(d: Derived, e: Event) -> bool:
     """available 一律**累加**维护（023），不再事后重算。"""
     if e.kind == KIND_RESERVE:
         rid = e.reservation_id or "?"
         if rid in d.reservations:
             d.anomalies.append(("duplicate_creation_id", rid))
-            return
+            return False
         r = Reservation(reservation_id=rid, aid=e.aid, resource=e.resource, pool=e.pool,
                         qty=e.qty or 0, reserved_remaining=e.qty or 0,
                         origin_request_id=e.operation_id, created_gen=e.gen)
@@ -263,12 +268,12 @@ def _apply(d: Derived, e: Event) -> None:
         p = d.pool[(e.resource, e.pool)]
         p["reserved"] += e.qty or 0
         p["available"] -= e.qty or 0
-        return
+        return True
 
     rid = e.reservation_id
     if rid is None or rid not in d.reservations:
         d.anomalies.append(("event_without_reservation", e.event_id, rid))
-        return
+        return False
     r = d.reservations[rid]
     d.events_by_res.setdefault(rid, []).append(e)
     p = d.pool[(e.resource, e.pool)]
@@ -292,12 +297,13 @@ def _apply(d: Derived, e: Event) -> None:
             p["available"] += q
         else:
             d.anomalies.append(("illegal_from_bucket", e.event_id, e.from_bucket))
+            return False
 
     elif e.kind == KIND_TRANSFER:
         tgt_id = e.target_reservation_id or "?"
         if tgt_id in d.reservations:
             d.anomalies.append(("duplicate_creation_id", tgt_id))
-            return
+            return False
         r.reserved_remaining -= q
         r.transferred_out_total += q
         p["reserved"] -= q
@@ -314,7 +320,7 @@ def _apply(d: Derived, e: Event) -> None:
         ubid = e.unknown_batch_id or "?"
         if ubid in d.batches:
             d.anomalies.append(("duplicate_unknown_batch_id", ubid))
-            return
+            return False
         src = e.source_bucket or "reserved"
         if src == "reserved":
             r.reserved_remaining -= q
@@ -342,6 +348,8 @@ def _apply(d: Derived, e: Event) -> None:
 
     else:
         d.anomalies.append(("unknown_kind", e.event_id, e.kind))
+        return False
+    return True
 
 
 # ---------------------------------------------------------------- 检查器
@@ -391,6 +399,12 @@ def check_all(d: Derived) -> list[tuple[str, bool, str]]:
                 bad4.append((rid, "transfer_target_mismatch"))
             if r.parent_reservation_id != c.reservation_id:
                 bad4.append((rid, "parent_missing"))
+            # 025：目标 origin 必须等于该 TRANSFER 的 operation_id（否则只校验两边相等会自证）
+            if c.target_origin_request_id != c.operation_id:
+                bad4.append((rid, "target_origin_not_transfer_op",
+                             c.target_origin_request_id, c.operation_id))
+            if r.origin_request_id != c.target_origin_request_id:
+                bad4.append((rid, "target_origin_mismatch"))
             parent = d.reservations.get(c.reservation_id)
             if parent is None:
                 bad4.append((rid, "parent_not_found"))
@@ -407,7 +421,7 @@ def check_all(d: Derived) -> list[tuple[str, bool, str]]:
         # 后续事件继承 origin（TRANSFER 是目标侧的创建事件，其 origin 属源侧，需豁免）
         for e in d.events_by_res.get(rid, []):
             if e.kind in (KIND_CONSUME, KIND_RELEASE, KIND_UNKNOWN, KIND_RECONCILE):
-                if e.origin_request_id not in (None, r.origin_request_id):
+                if e.origin_request_id != r.origin_request_id:      # 025：None 不再合法
                     bad4.append((rid, "origin_not_inherited", e.event_id))
     out.append(("C4", not bad4, f"断链 {bad4}" if bad4 else "ok"))
 
@@ -443,7 +457,7 @@ def check_all(d: Derived) -> list[tuple[str, bool, str]]:
 
     # C6 分类与 reason 匹配
     bad6 = []
-    for e in d.context_log + d.conflict_log:
+    for e in d.business_log + d.context_log + d.conflict_log:   # 025：三类全覆盖
         try:
             expect = classify(e.reason)
         except ValueError:
@@ -554,9 +568,12 @@ class Ledger:
 
     def _reject(self, op: str, fp: str, cls: str, reason: str,
                 aid: str = "", resource: str = "cpu", pool: str = "normal",
-                qty: int | None = None, at_us: int = 0) -> dict[str, Any]:
+                qty: int | None = None, at_us: int = 0,
+                gen: int | None = None) -> dict[str, Any]:
+        # 025：拒绝记录必须保留**原始请求**携带的 gen，不得用 current_gen 覆盖
+        req_gen = gen if gen is not None else getattr(self, "_req_gen", self._current_gen)
         self._append(kind=KIND_REJECTED, operation_id=op, fingerprint=fp,
-                     gen=self._current_gen, aid=aid, resource=resource, pool=pool,
+                     gen=req_gen, aid=aid, resource=resource, pool=pool,
                      qty=qty, rejection_class=cls, reason=reason, at_us=at_us)
         if cls == CLS_CONFLICT:
             self._conflict_index.setdefault(op, set()).add(fp)
@@ -607,6 +624,7 @@ class Ledger:
     # -------------------------------------------------- 六类事件
     def reserve(self, *, aid: str, resource: str, pool: str, qty: int,
                 gen: int, operation_id: str, at_us: int = 0) -> dict[str, Any]:
+        self._req_gen = gen          # 025：供 _reject 记录原始 gen
         fields = {"aid": aid, "resource": resource, "pool": pool, "qty": qty}
         fp = fingerprint(KIND_RESERVE, fields)
         hit = self._idem(operation_id, fp)
@@ -628,6 +646,7 @@ class Ledger:
 
     def consume(self, *, aid: str, resource: str, pool: str, reservation_id: str,
                 qty: int, gen: int, operation_id: str, at_us: int = 0) -> dict[str, Any]:
+        self._req_gen = gen          # 025：供 _reject 记录原始 gen
         fields = {"aid": aid, "resource": resource, "pool": pool,
                   "reservation_id": reservation_id, "qty": qty}
         fp = fingerprint(KIND_CONSUME, fields)
@@ -652,6 +671,7 @@ class Ledger:
     def release(self, *, aid: str, resource: str, pool: str, reservation_id: str,
                 qty: int, from_bucket: str, gen: int, operation_id: str,
                 at_us: int = 0) -> dict[str, Any]:
+        self._req_gen = gen          # 025：供 _reject 记录原始 gen
         fields = {"aid": aid, "resource": resource, "pool": pool,
                   "reservation_id": reservation_id, "from_bucket": from_bucket, "qty": qty}
         fp = fingerprint(KIND_RELEASE, fields)
@@ -680,6 +700,7 @@ class Ledger:
     def transfer(self, *, aid: str, target: str, resource: str, pool: str,
                  reservation_id: str, qty: int, gen: int, operation_id: str,
                  at_us: int = 0) -> dict[str, Any]:
+        self._req_gen = gen          # 025：供 _reject 记录原始 gen
         fields = {"aid": aid, "target": target, "resource": resource,
                   "reservation_id": reservation_id, "qty": qty}
         fp = fingerprint(KIND_TRANSFER, fields)
@@ -708,6 +729,7 @@ class Ledger:
     def mark_unknown(self, *, aid: str, resource: str, pool: str, reservation_id: str,
                      qty: int, source_bucket: str, gen: int, operation_id: str,
                      at_us: int = 0) -> dict[str, Any]:
+        self._req_gen = gen          # 025：供 _reject 记录原始 gen
         fields = {"aid": aid, "resource": resource, "reservation_id": reservation_id,
                   "source_bucket": source_bucket, "qty": qty}
         fp = fingerprint(KIND_UNKNOWN, fields)
@@ -737,6 +759,7 @@ class Ledger:
     def reconcile(self, *, aid: str, resource: str, pool: str, reservation_id: str,
                   unknown_batch_id: str, unknown_qty: int, confirmed_qty: int,
                   gen: int, operation_id: str, at_us: int = 0) -> dict[str, Any]:
+        self._req_gen = gen          # 025：供 _reject 记录原始 gen
         fields = {"aid": aid, "resource": resource, "reservation_id": reservation_id,
                   "unknown_batch_id": unknown_batch_id, "unknown_qty": unknown_qty,
                   "confirmed_qty": confirmed_qty}

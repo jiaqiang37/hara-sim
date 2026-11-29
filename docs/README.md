@@ -42,7 +42,9 @@ docs/
 | **020** | [`packages/020-20261129.md`](packages/020-20261129.md) | **拒绝分类统一 + 事件顺序权威化**（4 份合一，1573 行）—— `ledger_seq`、C14 |
 | **021** | [`packages/021-20261129.md`](packages/021-20261129.md) | **C14 原始顺序校验 + Ledger 实施准备**（4 份合一，1660 行）—— 两阶段重建、seq 原子性、D1/D2 决策同步 |
 | **022** | [`packages/022-20261129.md`](packages/022-20261129.md) | **Ledger 最小实现与独立测试**（3 份合一，1169 行）—— 65 条测试全过、11 条负控制、50 条回归全绿 |
-| **023** | [`packages/023-20261129.md`](packages/023-20261129.md) | **双审计问题合并修复**（3 份合一，1276 行）—— 代际实时校验、归属、负桶、CONTEXT 幂等、101 条测试。**当前最新** |
+| **023** | [`packages/023-20261129.md`](packages/023-20261129.md) | **双审计问题合并修复**（3 份合一，1276 行）—— 代际实时校验、归属、负桶、CONTEXT 幂等、101 条测试 |
+| **024** | [`specs/version-consistency-024.md`](specs/version-consistency-024.md) | 版本一致性核验（只读取证，非交付包） |
+| **025** | [`packages/025-20261129.md`](packages/025-20261129.md) | **重建结果与审计完整性修复**—— 虚假 APPLIED、C4 精确继承、拒绝保留原始 gen、C6 三类、122 条测试。**当前最新** |
 
 ## 规格与审计（单份）
 
@@ -69,6 +71,8 @@ docs/
 | [ledger-test-report-023.md](specs/ledger-test-report-023.md) | **测试报告（023 修复后）**：101 条明细、新增 36 条、回归 50 条 |
 | [protocol-revision-023.md](specs/protocol-revision-023.md) | **023 协议修订记录**：双审计问题 / 代际实时校验 / 归属 / 负桶 / CONTEXT 幂等 / 创建 ID |
 | [version-consistency-024.md](specs/version-consistency-024.md) | **023 版本一致性核验**：commit/父/分支/status/变更清单/raw 取证/逐项行号 |
+| [protocol-revision-025.md](specs/protocol-revision-025.md) | **025 协议修订记录**：虚假 APPLIED / C4 精确继承 / 拒绝原始 gen / C6 三类 / 断言修正 |
+| [ledger-test-report-025.md](specs/ledger-test-report-025.md) | **测试报告（025）**：122 条明细、新增 21 条、回归 50 条 |
 | [ledger-audit-external-20261129.md](specs/ledger-audit-external-20261129.md) | **外部独立审计原文**（Claude Opus 5.5，审计对象 commit `71b6d11`）：3 个 P0 + 5 个 P1 + 4 个 P2，**缺陷尚未修复** |
 | [git-baseline-init.md](specs/git-baseline-init.md) | Git 基线初始化报告（八项输出） |
 | [resource-management-design-v1.8.md](specs/resource-management-design-v1.8.md) | 资源管理架构设计 v1.8（前一阶段收口，历史参考） |
