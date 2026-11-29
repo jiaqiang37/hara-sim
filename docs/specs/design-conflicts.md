@@ -28,6 +28,14 @@
 | **D31** | 同 `operation_id` 但参数不同（qty 变了）算 `id_conflict` 还是新意图 | Ledger SPEC §12 |
 | **D32** | PRE 重启后是 Coordinator 推还是 PRE 拉 | Fencing SPEC §11 |
 | **D33** | 未来跨重启 Fencing 的"可信启动世代"由谁提供 | Fencing SPEC §11 |
+| **D34**（015） | 消耗型的"未用预留到期"：直接作废还是退回 available | Ledger SPEC §11 |
+| **D35**（015） | 占用型 `RELEASE(from=occupied)` 是否需要独立的"终止占用"确认 | Ledger SPEC §11 |
+
+**015 补充说明**：
+
+- 014 把 D30/D31 列为未决，**015 已裁决**：D30 → 调用方维护序号、账本只校验唯一性；D31 → 同 ID 不同参数返回 `ID_CONFLICT`；
+- 015 新增两条 D34/D35，仍待裁决；
+- D1/D2/D6/D9/D17–D19 **本轮仍未触碰**，判断不变：真正卡住实施的仍是 **D1 与 D2**。
 
 **结论**：014 之后，**真正卡住实施的仍是 D1 与 D2**。本轮不改变这一判断。
 

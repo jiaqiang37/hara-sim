@@ -86,6 +86,14 @@ class FencingToken:
 | 3 | PRE 丢失全部状态后，旧代际在跨进程场景中永不复活 | `OUT_OF_SCOPE:pre_state_loss` |
 | 4 | 真正的持久化崩溃恢复 | `OUT_OF_SCOPE:crash_recovery` |
 | 5 | 分布式环境下的全局 Fencing 保证 | `OUT_OF_SCOPE:distributed_fencing` |
+| **6** | **PRE 重启后重装同一代际时的旧 Token 重放** | `OUT_OF_SCOPE:pre_replay`（证据见 F6b） |
+
+### 3.2.1 第一阶段能力声明（原话，可直接引用）
+
+> 第一阶段验证的是**有限运行周期内的代际隔离**与**重启 fail-closed 行为**，
+> 不是完整的跨重启 Fencing 保证。具体地：
+> PRE 重启后在同代际重装的情况下，未过期的旧 Token 仍会被接受（F6b）；
+> Coordinator 重启后的代际连续性未验证（F7）。
 
 **一句话**：本阶段 Fencing 的保证是**单个 PRE 生命周期内**的单调性，不是**跨重启**的持久保证。任何"重启后旧授权一定失效"的说法，在本阶段都**没有证据**。
 
@@ -234,6 +242,39 @@ PRE 的 barrier 生效 ⇔ PRE.max_accepted_gen = G
 | trace | `entry.install(5)`、`entry.ack(5)` |
 | 断言 | 首个被接受操作的 gen == 5 |
 
+### F6b 反例：PRE 重启后旧 Token 重放（015 必答）
+
+```text
+初始：PRE ACCEPTING(5)；旧 Token: gen=5, expires_us=2000
+触发：PRE 重启 → UNINIT
+      重新安装：INSTALL(5) → ACCEPTING(5)
+      使用旧 Token（gen=5, now < 2000）
+```
+
+**结果：会被接受。**
+
+逐步推演：
+
+| 步 | 状态 | 判定依据 |
+|---|---|---|
+| 重启 | `UNINIT` | 拒绝一切 ✓ |
+| `INSTALL(5)` | `max_accepted=5` | 安装流程允许同代际重装 |
+| 旧 Token (gen=5) | **接受** | `gen == max_accepted` 且 `now < expires` |
+
+**为什么**：PRE 无持久状态，重启后无法区分"这个 gen=5 是我上一段生命周期见过的"还是"新签发的"。Token 里也没有会话标识（`nonce` 是防手滑，不是会话绑定）。**同代际重装 + 未过期 ⇒ 旧 Token 天然合法。**
+
+**安全边界（必须写明）**：
+
+| 项 | 结论 |
+|---|---|
+| 重放窗口 | = 旧 Token 的剩余有效期（本例 ≤ 2000us） |
+| 若装的是更高代际（INSTALL(6)） | 旧 gen=5 **被拒**（`fenced`） |
+| 因此重放只在"重装同一代际"时成立 | 这正是第一阶段无法防的那种情况 |
+
+**第一阶段不得声称已解决 PRE 重启后的旧 Token 防重放问题。** 标记 `OUT_OF_SCOPE:pre_replay`。
+
+若要解决，需要"PRE 记住自己见过的最高代际"（需持久化）或"Token 绑定启动会话纪元"（需可信启动世代）——两者都超出第一阶段。
+
 ### F7 Coordinator 重启连续性
 
 | 项 | 内容 |
@@ -319,7 +360,13 @@ AUTH(G) ──入口升代──▶ AUTH(G+1)
 | Ledger 记录每笔额度的授权代际 | 跨进程/持久化场景下的全局 Fencing |
 | 部分入口未 ACK 时状态为 `PARTIAL` | 分区期间无越权（不可能保证） |
 
-**明确声明**：本阶段**没有**验证 Coordinator 重启后的代际连续性，也**没有**验证 Coordinator 与 PRE 同时重启的场景。这两项标记 `OUT_OF_SCOPE`，不得用单节点状态重置代替。
+**明确声明（015 扩充）**：本阶段**没有**验证下列三项：
+
+1. Coordinator 重启后的代际连续性（`OUT_OF_SCOPE:coordinator_restart`）；
+2. Coordinator 与 PRE 同时重启后的隔离（`OUT_OF_SCOPE:dual_restart`）；
+3. **PRE 重启后重装同一代际时，未过期旧 Token 会被接受**（`OUT_OF_SCOPE:pre_replay`，证据见 F6b）。
+
+不得用单节点状态重置代替任何一项的验证。
 
 ---
 
